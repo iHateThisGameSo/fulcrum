@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fulcrum.core.adapters import load_probe_cache, probe_all_runtimes
-from fulcrum.storage import StorageLayout
+from fulcrum.storage import StorageLayout, write_private_text
 
 VALID_STATUSES = ("draft", "ready", "in-progress", "blocked", "done", "cancelled")
 OPEN_STATUSES = {"draft", "ready", "in-progress", "blocked"}
@@ -134,11 +134,11 @@ def _parse_handoff_file(path: Path) -> dict[str, Any] | None:
     if META_START not in text:
         return None
     start = text.index(META_START) + len(META_START)
-    end = text.find(META_END, start)
-    if end == -1:
+    end = re.search(rf"^{re.escape(META_END)}[ \t]*$", text[start:], re.MULTILINE)
+    if end is None:
         return None
     try:
-        meta = json.loads(text[start:end].strip())
+        meta = json.loads(text[start : start + end.start()].strip())
         if isinstance(meta, dict) and meta.get("id"):
             meta["_file"] = str(path)
             return meta
@@ -149,16 +149,21 @@ def _parse_handoff_file(path: Path) -> dict[str, Any] | None:
 
 def rebuild_index(layout: StorageLayout) -> dict[str, Any]:
     """Self-healing index rebuild: scan all `H-*.md` files in `handoffs_dir`."""
-    layout.ensure_dirs()
+    with layout.transaction(layout.handoffs_dir):
+        return _rebuild_index(layout)
+
+
+def _rebuild_index(layout: StorageLayout) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     max_num = 0
     for path in sorted(layout.handoffs_dir.glob("H-*.md")):
+        # Reserve IDs of unreadable files too, so a new handoff cannot reuse one.
+        match = re.match(r"^H-(\d+)-", path.name)
+        if match:
+            max_num = max(max_num, int(match.group(1)))
         meta = _parse_handoff_file(path)
         if not meta:
             continue
-        match = re.match(r"^H-(\d+)$", str(meta["id"]))
-        if match:
-            max_num = max(max_num, int(match.group(1)))
         items.append(
             {
                 "id": meta["id"],
@@ -171,23 +176,14 @@ def rebuild_index(layout: StorageLayout) -> dict[str, Any]:
         )
     index = {"schema_version": 1, "next_number": max_num + 1, "items": items}
     idx_path = layout.handoffs_dir / "index.json"
-    tmp = idx_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, idx_path)
-    return index
-
-
-def _load_index(layout: StorageLayout) -> dict[str, Any]:
-    idx_path = layout.handoffs_dir / "index.json"
-    if not idx_path.exists():
-        return rebuild_index(layout)
+    encoded = json.dumps(index, indent=2, sort_keys=True) + "\n"
     try:
-        data = json.loads(idx_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            return data
+        if idx_path.stat().st_mode & 0o777 == 0o600 and idx_path.read_text(encoding="utf-8") == encoded:
+            return index
     except (OSError, ValueError):
         pass
-    return rebuild_index(layout)
+    write_private_text(idx_path, encoded)
+    return index
 
 
 def create_handoff(
@@ -205,35 +201,33 @@ def create_handoff(
     """Create a new durable handoff file and update the index."""
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid status {status!r}; expected one of {VALID_STATUSES}")
-    layout.ensure_dirs()
-    idx = _load_index(layout)
-    num = int(idx.get("next_number", 1))
-    hid = f"H-{num:03d}"
-    filename = f"{hid}-{_slugify(title)}.md"
-    file_path = layout.handoffs_dir / filename
-
-    now = _now_iso()
     git_meta = inspect_git_repo(repo) if repo else {}
-    meta: dict[str, Any] = {
-        "id": hid,
-        "title": title.strip(),
-        "status": status,
-        "created_at": now,
-        "updated_at": now,
-        "last_runtime": runtime,
-        "goal": goal.strip(),
-        "next_step": next_step.strip(),
-        "decisions": list(decisions or []),
-        "blockers": list(blockers or []),
-        "git": git_meta,
-        "notes": [],
-    }
-    tmp = file_path.with_suffix(".md.tmp")
-    tmp.write_text(_render_handoff_md(meta), encoding="utf-8")
-    os.replace(tmp, file_path)
-    rebuild_index(layout)
-    meta["_file"] = str(file_path)
-    return meta
+    with layout.transaction(layout.handoffs_dir):
+        idx = _rebuild_index(layout)
+        num = int(idx.get("next_number", 1))
+        hid = f"H-{num:03d}"
+        filename = f"{hid}-{_slugify(title)}.md"
+        file_path = layout.handoffs_dir / filename
+
+        now = _now_iso()
+        meta: dict[str, Any] = {
+            "id": hid,
+            "title": title.strip(),
+            "status": status,
+            "created_at": now,
+            "updated_at": now,
+            "last_runtime": runtime,
+            "goal": goal.strip(),
+            "next_step": next_step.strip(),
+            "decisions": list(decisions or []),
+            "blockers": list(blockers or []),
+            "git": git_meta,
+            "notes": [],
+        }
+        write_private_text(file_path, _render_handoff_md(meta))
+        _rebuild_index(layout)
+        meta["_file"] = str(file_path)
+        return meta
 
 
 def get_handoff(layout: StorageLayout, handoff_id: str) -> dict[str, Any] | None:
@@ -249,7 +243,7 @@ def get_handoff(layout: StorageLayout, handoff_id: str) -> dict[str, Any] | None
 
 
 def list_handoffs(layout: StorageLayout, *, open_only: bool = False) -> list[dict[str, Any]]:
-    idx = _load_index(layout)
+    idx = rebuild_index(layout)
     items = list(idx.get("items", []))
     if open_only:
         items = [i for i in items if i.get("status") in OPEN_STATUSES]
@@ -271,41 +265,40 @@ def update_handoff(
     refresh_git: bool = True,
 ) -> dict[str, Any]:
     """Update an existing handoff atomically."""
-    meta = get_handoff(layout, handoff_id)
-    if meta is None:
-        raise KeyError(f"Handoff not found: {handoff_id}")
-    file_path = Path(meta.pop("_file"))
+    with layout.transaction(layout.handoffs_dir):
+        meta = get_handoff(layout, handoff_id)
+        if meta is None:
+            raise KeyError(f"Handoff not found: {handoff_id}")
+        file_path = Path(meta.pop("_file"))
 
-    if status is not None:
-        if status not in VALID_STATUSES:
-            raise ValueError(f"Invalid status {status!r}; expected one of {VALID_STATUSES}")
-        meta["status"] = status
-    if goal is not None:
-        meta["goal"] = goal.strip()
-    if next_step is not None:
-        meta["next_step"] = next_step.strip()
-    if add_decision:
-        meta.setdefault("decisions", []).append(add_decision.strip())
-    if clear_blockers:
-        meta["blockers"] = []
-    if add_blocker:
-        meta.setdefault("blockers", []).append(add_blocker.strip())
-    if runtime:
-        meta["last_runtime"] = runtime
-    if note:
-        meta.setdefault("notes", []).append(
-            {"ts": _now_iso(), "runtime": runtime or meta.get("last_runtime", "unknown"), "text": note.strip()}
-        )
-    if refresh_git and (meta.get("git") or {}).get("repo"):
-        meta["git"] = inspect_git_repo(meta["git"]["repo"])
+        if status is not None:
+            if status not in VALID_STATUSES:
+                raise ValueError(f"Invalid status {status!r}; expected one of {VALID_STATUSES}")
+            meta["status"] = status
+        if goal is not None:
+            meta["goal"] = goal.strip()
+        if next_step is not None:
+            meta["next_step"] = next_step.strip()
+        if add_decision:
+            meta.setdefault("decisions", []).append(add_decision.strip())
+        if clear_blockers:
+            meta["blockers"] = []
+        if add_blocker:
+            meta.setdefault("blockers", []).append(add_blocker.strip())
+        if runtime:
+            meta["last_runtime"] = runtime
+        if note:
+            meta.setdefault("notes", []).append(
+                {"ts": _now_iso(), "runtime": runtime or meta.get("last_runtime", "unknown"), "text": note.strip()}
+            )
+        if refresh_git and (meta.get("git") or {}).get("repo"):
+            meta["git"] = inspect_git_repo(meta["git"]["repo"])
 
-    meta["updated_at"] = _now_iso()
-    tmp = file_path.with_suffix(".md.tmp")
-    tmp.write_text(_render_handoff_md(meta), encoding="utf-8")
-    os.replace(tmp, file_path)
-    rebuild_index(layout)
-    meta["_file"] = str(file_path)
-    return meta
+        meta["updated_at"] = _now_iso()
+        write_private_text(file_path, _render_handoff_md(meta))
+        _rebuild_index(layout)
+        meta["_file"] = str(file_path)
+        return meta
 
 
 def build_resume_packet(

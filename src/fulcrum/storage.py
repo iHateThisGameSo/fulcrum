@@ -6,9 +6,33 @@ Designed so project-local layouts can be added later without changing core logic
 
 from __future__ import annotations
 
+import fcntl
 import os
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create a managed directory and restrict access to its owner."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.stat().st_mode & 0o777 != 0o700:
+        path.chmod(0o700)
+
+
+def write_private_text(path: Path, content: str) -> None:
+    """Replace a state file atomically using a private, unique temporary file."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -84,4 +108,16 @@ class StorageLayout:
             self.inbox_dir,
             self.backups_dir,
         ):
-            directory.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(directory)
+
+    @contextmanager
+    def transaction(self, directory: Path) -> Iterator[None]:
+        """Serialize state changes separately from user-facing scope locks."""
+        self.ensure_dirs()
+        # Keep the lock file in place so every process locks the same inode.
+        fd = os.open(directory / ".transaction", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)

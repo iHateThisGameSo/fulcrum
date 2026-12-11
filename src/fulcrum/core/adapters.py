@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fulcrum.storage import StorageLayout
+from fulcrum.storage import StorageLayout, write_private_text
 
 BRIDGE_MARKER = "<!-- fulcrum:managed-bridge -->"
 
@@ -257,9 +257,7 @@ def probe_all_runtimes(
 
     if write_cache:
         layout.ensure_dirs()
-        tmp = layout.probe_cache_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, layout.probe_cache_file)
+        write_private_text(layout.probe_cache_file, json.dumps(results, indent=2, sort_keys=True) + "\n")
     return results
 
 

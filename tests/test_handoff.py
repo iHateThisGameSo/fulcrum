@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 from fulcrum.core.handoff import (
     build_resume_packet,
@@ -111,3 +114,84 @@ def test_resume_degrades_gracefully_when_target_cli_missing(tmp_path: Path) -> N
     assert res["ok"] is False
     assert res["degraded_to_prompt"] is True
     assert "Resume Handoff H-001" in res["packet"]
+
+
+def test_concurrent_creates_assign_unique_ids(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    count = 12
+    start = Barrier(count)
+
+    def create(number: int) -> str:
+        start.wait(timeout=5)
+        return create_handoff(layout, f"Task {number}")["id"]
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        ids = list(pool.map(create, range(count)))
+
+    assert sorted(ids) == [f"H-{number:03d}" for number in range(1, count + 1)]
+    assert [item["id"] for item in list_handoffs(layout)] == sorted(ids)
+    assert len(list(layout.handoffs_dir.glob("H-*.md"))) == count
+
+
+def test_concurrent_updates_preserve_every_note(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    handoff_id = create_handoff(layout, "Shared work")["id"]
+    notes = [f"Note {number}" for number in range(12)]
+    start = Barrier(len(notes))
+
+    def update(note: str) -> None:
+        start.wait(timeout=5)
+        update_handoff(layout, handoff_id, note=note)
+
+    with ThreadPoolExecutor(max_workers=len(notes)) as pool:
+        list(pool.map(update, notes))
+
+    stored = get_handoff(layout, handoff_id)
+    assert stored is not None
+    assert sorted(entry["text"] for entry in stored["notes"]) == sorted(notes)
+
+
+def test_html_comment_end_round_trips_in_handoff_text(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    note = "Example HTML comment:\n<!-- line -->\nEnd of example."
+    handoff_id = create_handoff(layout, "Document <!-- example -->")["id"]
+    update_handoff(layout, handoff_id, note=note)
+
+    stored = get_handoff(layout, handoff_id)
+    assert stored is not None
+    assert stored["notes"][0]["text"] == note
+    assert "Document <!-- example -->" in build_resume_packet(layout, handoff_id)
+    assert [item["id"] for item in list_handoffs(layout)] == [handoff_id]
+
+
+def test_valid_but_stale_index_recovers_after_interrupted_write(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    create_handoff(layout, "First task")
+    index = layout.handoffs_dir / "index.json"
+    stale = index.read_bytes()
+    second = create_handoff(layout, "Second task")
+    index.write_bytes(stale)
+
+    assert [item["id"] for item in list_handoffs(layout)] == ["H-001", "H-002"]
+    index.write_bytes(stale)
+    assert create_handoff(layout, "Second task")["id"] == "H-003"
+    assert get_handoff(layout, "H-002")["title"] == second["title"]
+
+
+def test_transactions_work_inside_public_scope_lock(tmp_path: Path) -> None:
+    env = {
+        **_clean_git_env(),
+        "FULCRUM_HOME": str(tmp_path),
+        "FULCRUM_STATE_DIR": str(tmp_path / "state"),
+        "FULCRUM_CONFIG_DIR": str(tmp_path / "config"),
+    }
+    cli = [sys.executable, "-m", "fulcrum.cli"]
+    for command in (
+        ["handoff", "new", "From scope lock"],
+        ["inbox", "send", "--to", "agy:scope-check", "--body", "Hello"],
+    ):
+        result = subprocess.run(
+            [*cli, "lock", "exec", "--reason", "Regression", str(tmp_path), "--", *cli, *command],
+            env=env, check=True, capture_output=True, text=True, timeout=10,
+        )
+        assert result.stdout

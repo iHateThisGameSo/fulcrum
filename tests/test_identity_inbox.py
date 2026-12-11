@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -114,3 +115,34 @@ def test_expired_messages_are_hidden_and_pruned_by_heal(tmp_path: Path) -> None:
     res = heal(layout, dry_run=False, run_probe=False)
     assert any(r["code"] == "EXPIRED_INBOX" for r in res["repairs"])
     assert prune_expired_messages(layout) == 0
+
+
+def test_idempotent_sends_are_atomic(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    sender = detect_runtime(explicit_as="codex:sender")
+    count = 12
+    start = Barrier(count)
+
+    def send(_: int) -> tuple[dict, bool]:
+        start.wait(timeout=5)
+        return send_message(layout, sender=sender, to="agy:recipient", body="Hello", idempotency_key="one-delivery")
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        results = list(pool.map(send, range(count)))
+
+    assert sum(created for _, created in results) == 1
+    assert len({env["message_id"] for env, _ in results}) == 1
+    assert len(read_messages(layout, runtime="agy", session_id="recipient")) == 1
+
+
+def test_send_can_retry_an_expired_idempotency_key(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    sender = detect_runtime(explicit_as="codex:sender")
+    original, _ = send_message(layout, sender=sender, to="agy:recipient", body="Original",
+                               idempotency_key="one-delivery", ttl_seconds=0)
+    retried, created = send_message(layout, sender=sender, to="agy:recipient", body="Retry",
+                                    idempotency_key="one-delivery", ttl_seconds=60)
+
+    assert created
+    assert retried["message_id"] != original["message_id"]
+    assert read_messages(layout, runtime="agy", session_id="recipient") == [retried]
