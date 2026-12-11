@@ -132,7 +132,7 @@ def builtin_adapters() -> dict[str, AdapterSpec]:
             display_name="Antigravity (AGY)",
             bridge_files=(".gemini/config/plugins/host-agent-policy/rules/AGENTS.md",),
             bridge_mode="pointer",
-            mcp_config_paths=(".gemini/antigravity/mcp_config.json",),
+            mcp_config_paths=(".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"),
             cli_binaries=("agy",),
             session_env_vars=(
                 "AGY_CONVERSATION_ID",
