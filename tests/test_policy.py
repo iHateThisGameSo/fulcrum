@@ -181,3 +181,19 @@ def test_cli_init_doctor_policy_roundtrip(tmp_path: Path, monkeypatch, capsys) -
     assert main(["doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["ok"] is True
+
+
+def test_os_immutable_policy_is_recognized_as_locked(tmp_path: Path, monkeypatch) -> None:
+    layout = _layout(tmp_path)
+    init_workspace(layout, lock_policy=False, run_probe=False)
+    assert policy_status(layout)["locked"] is False
+
+    monkeypatch.setattr("fulcrum.core.policy._is_os_immutable", lambda _p: True)
+    st = policy_status(layout)
+    assert st["immutable"] is True
+    assert st["locked"] is True
+
+    diag = diagnose(layout, run_probe=False)
+    codes = {f["code"] for f in diag["findings"]}
+    assert "POLICY_OK" in codes
+    assert "POLICY_UNLOCKED" not in codes

@@ -117,17 +117,53 @@ def _is_read_only(path: Path) -> bool:
         return False
 
 
+def _is_os_immutable(path: Path) -> bool:
+    """Detect OS-level immutability (`chattr +i` on Linux, `chflags uchg` on macOS)."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        try:
+            flags = getattr(path.stat(), "st_flags", 0)
+            uf_imm = getattr(stat, "UF_IMMUTABLE", 0x2)
+            sf_imm = getattr(stat, "SF_IMMUTABLE", 0x20000)
+            return bool(flags & (uf_imm | sf_imm))
+        except OSError:
+            return False
+
+    if sys_name == "Linux":
+        lsattr = shutil.which("lsattr")
+        if not lsattr:
+            return False
+        try:
+            proc = subprocess.run(
+                [lsattr, "-d", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return False
+            attr_field = proc.stdout.strip().split()[0]
+            return "i" in attr_field
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    return False
+
+
 def policy_status(layout: StorageLayout) -> dict[str, Any]:
     """Return status metadata for the global policy file."""
     path = layout.policy_file
     if not path.exists():
-        return {"exists": False, "path": str(path), "locked": False, "lines": 0}
+        return {"exists": False, "path": str(path), "locked": False, "immutable": False, "lines": 0}
     text = path.read_text(encoding="utf-8", errors="replace")
     mode = stat.S_IMODE(path.stat().st_mode)
+    immutable = _is_os_immutable(path)
     return {
         "exists": True,
         "path": str(path),
-        "locked": _is_read_only(path),
+        "locked": _is_read_only(path) or immutable,
+        "immutable": immutable,
         "mode": oct(mode),
         "lines": len(text.splitlines()),
         "bytes": len(text.encode("utf-8")),
