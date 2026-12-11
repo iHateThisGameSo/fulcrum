@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fulcrum.storage import StorageLayout
+from fulcrum.storage import StorageLayout, ensure_private_dir
 
 OK = 0
 BUSY = 1
@@ -243,7 +243,7 @@ def _write_meta(fd: int, meta: dict[str, Any]) -> None:
 
 
 def _acquire_registry(locks_dir: Path, timeout: float = REGISTRY_MIN_WAIT_S) -> int:
-    locks_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(locks_dir)
     reg_path = locks_dir / REGISTRY_FILENAME
     fd = _open_lock_file(reg_path)
     deadline = time.monotonic() + max(timeout, REGISTRY_MIN_WAIT_S)

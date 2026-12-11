@@ -8,14 +8,13 @@ Payloads are strictly treated as untrusted data, never executed as commands.
 from __future__ import annotations
 
 import json
-import os
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fulcrum.core.identity import RuntimeIdentity, parse_address, validate_session_id
-from fulcrum.storage import StorageLayout
+from fulcrum.storage import StorageLayout, ensure_private_dir, write_private_text
 
 
 def _now_ts() -> float:
@@ -31,11 +30,8 @@ def _box_dir(layout: StorageLayout, runtime: str, session_id: str) -> Path:
     return layout.inbox_dir / runtime / session_id
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def _write_envelope(path: Path, data: dict[str, Any]) -> None:
+    write_private_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 def _is_expired(env: dict[str, Any], now: float | None = None) -> bool:
@@ -61,38 +57,40 @@ def send_message(
     """Deliver a durable JSON envelope to `<runtime>:<session_id>`."""
     dst_runtime, dst_sid = parse_address(to)
     box = _box_dir(layout, dst_runtime, dst_sid)
-    box.mkdir(parents=True, exist_ok=True)
+    with layout.transaction(layout.inbox_dir):
+        ensure_private_dir(box.parent)
+        ensure_private_dir(box)
+        now = _now_ts()
 
-    if idempotency_key:
-        for existing_path in sorted(box.glob("*.json")):
-            try:
-                existing = json.loads(existing_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if existing.get("idempotency_key") == idempotency_key:
-                return existing, False
+        if idempotency_key:
+            for existing_path in sorted(box.glob("*.json")):
+                try:
+                    existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if existing.get("idempotency_key") == idempotency_key and not _is_expired(existing, now):
+                    return existing, False
 
-    msg_id = str(uuid.uuid4())
-    now = _now_ts()
-    envelope: dict[str, Any] = {
-        "schema_version": 1,
-        "message_id": msg_id,
-        "created_at": _now_iso(),
-        "created_at_epoch": now,
-        "expires_at_epoch": (now + ttl_seconds) if ttl_seconds is not None else None,
-        "from": sender.to_dict(),
-        "to": f"{dst_runtime}:{dst_sid}",
-        "type": msg_type,
-        "correlation_id": correlation_id,
-        "reply_to": reply_to,
-        "idempotency_key": idempotency_key,
-        "payload_is_data": True,
-        "body": body,
-        "acked": False,
-        "acked_at": None,
-    }
-    _atomic_write_json(box / f"{msg_id}.json", envelope)
-    return envelope, True
+        msg_id = str(uuid.uuid4())
+        envelope: dict[str, Any] = {
+            "schema_version": 1,
+            "message_id": msg_id,
+            "created_at": _now_iso(),
+            "created_at_epoch": now,
+            "expires_at_epoch": (now + ttl_seconds) if ttl_seconds is not None else None,
+            "from": sender.to_dict(),
+            "to": f"{dst_runtime}:{dst_sid}",
+            "type": msg_type,
+            "correlation_id": correlation_id,
+            "reply_to": reply_to,
+            "idempotency_key": idempotency_key,
+            "payload_is_data": True,
+            "body": body,
+            "acked": False,
+            "acked_at": None,
+        }
+        _write_envelope(box / f"{msg_id}.json", envelope)
+        return envelope, True
 
 
 def read_messages(
@@ -133,13 +131,16 @@ def ack_message(
     """Mark a message in `<runtime>:<session_id>` as acknowledged."""
     validate_session_id(message_id)
     path = _box_dir(layout, runtime, session_id) / f"{message_id}.json"
-    if not path.exists():
-        raise KeyError(f"Message not found: {message_id}")
-    env = json.loads(path.read_text(encoding="utf-8"))
-    env["acked"] = True
-    env["acked_at"] = _now_iso()
-    _atomic_write_json(path, env)
-    return env
+    with layout.transaction(layout.inbox_dir):
+        if not path.exists():
+            raise KeyError(f"Message not found: {message_id}")
+        env = json.loads(path.read_text(encoding="utf-8"))
+        env["acked"] = True
+        env["acked_at"] = _now_iso()
+        ensure_private_dir(path.parent.parent)
+        ensure_private_dir(path.parent)
+        _write_envelope(path, env)
+        return env
 
 
 def reply_message(
@@ -177,17 +178,18 @@ def prune_expired_messages(layout: StorageLayout) -> int:
     """Self-healing cleanup: remove expired inbox envelopes across all sessions."""
     if not layout.inbox_dir.exists():
         return 0
-    now = _now_ts()
-    removed = 0
-    for path in layout.inbox_dir.rglob("*.json"):
-        try:
-            env = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if _is_expired(env, now):
+    with layout.transaction(layout.inbox_dir):
+        now = _now_ts()
+        removed = 0
+        for path in layout.inbox_dir.rglob("*.json"):
             try:
-                path.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                pass
-    return removed
+                env = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if _is_expired(env, now):
+                try:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed

@@ -29,7 +29,7 @@ from fulcrum.core.adapters import (
 )
 from fulcrum.core.inbox import prune_expired_messages
 from fulcrum.core.lock import prune_stale_locks
-from fulcrum.storage import StorageLayout
+from fulcrum.storage import StorageLayout, ensure_private_dir, write_private_text
 
 MAX_POLICY_LINES = 180
 MAX_LEARNINGS_ITEMS = 15
@@ -59,13 +59,18 @@ def _backup_file(layout: StorageLayout, target: Path) -> Path:
     """Copy an existing file into `layout.backups_dir` before modifying it."""
     ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     dest_dir = layout.backups_dir / ts
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(layout.backups_dir)
+    ensure_private_dir(dest_dir)
     safe_name = str(target).lstrip(os.sep).replace(os.sep, "__")
     dest = dest_dir / safe_name
     if target.is_symlink():
-        dest.write_text(f"symlink -> {os.readlink(target)}\n", encoding="utf-8")
+        write_private_text(dest, f"symlink -> {os.readlink(target)}\n")
     elif target.is_file():
-        shutil.copyfile(target, dest)
+        fd = os.open(dest, os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as output, target.open("rb") as source:
+            os.fchmod(output.fileno(), 0o600)
+            output.truncate(0)
+            shutil.copyfileobj(source, output)
     return dest
 
 
@@ -690,7 +695,9 @@ def heal(
     }
     if not dry_run and repairs:
         layout.ensure_dirs()
-        with layout.heal_log_file.open("a", encoding="utf-8") as fh:
+        fd = os.open(layout.heal_log_file, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
             fh.write(json.dumps(receipt, sort_keys=True) + "\n")
 
     after = diagnose(layout, run_probe=False) if not dry_run else diag
