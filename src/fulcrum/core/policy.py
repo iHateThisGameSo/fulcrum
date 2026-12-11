@@ -27,6 +27,7 @@ from fulcrum.core.adapters import (
     load_probe_cache,
     probe_all_runtimes,
 )
+from fulcrum.core.inbox import prune_expired_messages
 from fulcrum.core.lock import prune_stale_locks
 from fulcrum.storage import StorageLayout
 
@@ -633,6 +634,18 @@ def heal(
         if not dry_run:
             probe_all_runtimes(layout, write_cache=True)
         repairs.append({"code": "PROBE_REFRESH", "action": "refreshed-runtime-probe", "path": str(layout.probe_cache_file)})
+
+    if not dry_run:
+        expired_removed = prune_expired_messages(layout)
+        if expired_removed:
+            repairs.append(
+                {
+                    "code": "EXPIRED_INBOX",
+                    "action": "pruned-expired-messages",
+                    "count": expired_removed,
+                    "path": str(layout.inbox_dir),
+                }
+            )
 
     receipt = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

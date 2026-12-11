@@ -1,0 +1,116 @@
+"""Tests for runtime identity detection and durable cross-agent inbox messaging."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from fulcrum.core.identity import detect_runtime, normalize_runtime, parse_address, validate_session_id
+from fulcrum.core.inbox import (
+    ack_message,
+    prune_expired_messages,
+    read_messages,
+    reply_message,
+    send_message,
+)
+from fulcrum.core.policy import heal, init_workspace
+from fulcrum.storage import StorageLayout
+
+
+def _layout(tmp_path: Path) -> StorageLayout:
+    return StorageLayout.resolve(home=tmp_path)
+
+
+def test_runtime_aliases_and_session_id_validation() -> None:
+    assert normalize_runtime("gemini-cli") == "gemini"
+    assert normalize_runtime("antigravity") == "agy"
+    assert normalize_runtime("agy-raw") == "agy"
+    assert normalize_runtime("claude-code") == "claude"
+    assert normalize_runtime("codex-cli") == "codex"
+    assert parse_address("antigravity:sess_01.a-b") == ("agy", "sess_01.a-b")
+
+    with pytest.raises(ValueError):
+        validate_session_id("../escape")
+    with pytest.raises(ValueError):
+        validate_session_id("")
+    with pytest.raises(ValueError):
+        parse_address("no-colon")
+
+
+def test_detect_runtime_explicit_as_and_env_fallback() -> None:
+    explicit = detect_runtime(explicit_as="gemini-cli:g-123")
+    assert explicit.runtime == "gemini"
+    assert explicit.session_id == "g-123"
+    assert explicit.verified is False
+    assert explicit.address == "gemini:g-123"
+
+    env_only = detect_runtime(env={"GEMINI_SESSION_ID": "gem-42"})
+    assert env_only.runtime in ("gemini", "agy", "claude", "codex")
+
+
+def test_inbox_send_idempotency_read_ack_reply(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    codex_sender = detect_runtime(explicit_as="codex:c-1")
+    gemini_sender = detect_runtime(explicit_as="gemini:g-2")
+
+    env1, created1 = send_message(
+        layout,
+        sender=codex_sender,
+        to="gemini-cli:g-2",
+        body={"text": "Review PR #7"},
+        msg_type="review_request",
+        idempotency_key="pr7-req",
+    )
+    assert created1 is True
+    assert env1["to"] == "gemini:g-2"
+    assert env1["payload_is_data"] is True
+
+    # Idempotency prevents duplicate delivery
+    env2, created2 = send_message(
+        layout,
+        sender=codex_sender,
+        to="gemini:g-2",
+        body={"text": "Review PR #7"},
+        idempotency_key="pr7-req",
+    )
+    assert created2 is False
+    assert env2["message_id"] == env1["message_id"]
+
+    unread = read_messages(layout, runtime="gemini", session_id="g-2", unread_only=True)
+    assert len(unread) == 1
+    assert unread[0]["message_id"] == env1["message_id"]
+
+    acked = ack_message(layout, runtime="gemini", session_id="g-2", message_id=env1["message_id"])
+    assert acked["acked"] is True
+    assert read_messages(layout, runtime="gemini", session_id="g-2", unread_only=True) == []
+
+    reply_env, reply_created = reply_message(
+        layout,
+        sender=gemini_sender,
+        runtime="gemini",
+        session_id="g-2",
+        message_id=env1["message_id"],
+        body="Approved with 0 findings",
+    )
+    assert reply_created is True
+    assert reply_env["to"] == "codex:c-1"
+    assert reply_env["reply_to"] == env1["message_id"]
+
+    codex_msgs = read_messages(layout, runtime="codex", session_id="c-1", unread_only=True)
+    assert len(codex_msgs) == 1
+    assert codex_msgs[0]["body"] == "Approved with 0 findings"
+
+
+def test_expired_messages_are_hidden_and_pruned_by_heal(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    init_workspace(layout, run_probe=False)
+    sender = detect_runtime(explicit_as="claude:s-1")
+
+    send_message(layout, sender=sender, to="codex:s-2", body="ephemeral", ttl_seconds=-1)
+    assert read_messages(layout, runtime="codex", session_id="s-2") == []
+
+    res = heal(layout, dry_run=False, run_probe=False)
+    assert any(r["code"] == "EXPIRED_INBOX" for r in res["repairs"])
+    assert prune_expired_messages(layout) == 0

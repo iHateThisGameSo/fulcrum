@@ -5,9 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from fulcrum import __version__
+from fulcrum.core.handoff import (
+    VALID_STATUSES,
+    create_handoff,
+    get_handoff,
+    list_handoffs,
+    resume_handoff,
+    update_handoff,
+)
+from fulcrum.core.identity import detect_runtime, parse_address
+from fulcrum.core.inbox import ack_message, read_messages, reply_message, send_message
 from fulcrum.core.lock import (
     BUSY,
     OK,
@@ -26,12 +37,26 @@ from fulcrum.core.policy import (
     policy_unlock,
     render_gui_bridge,
 )
+from fulcrum.mcp.server import render_mcp_client_config, serve_stdio
 from fulcrum.storage import StorageLayout
 
 
 def _emit(data: Any, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data, indent=2, sort_keys=True))
+
+
+def _load_body(raw: str) -> Any:
+    if raw == "-":
+        text = sys.stdin.read()
+    elif raw.startswith("@"):
+        text = Path(raw[1:]).expanduser().read_text(encoding="utf-8")
+    else:
+        return raw
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
 
 
 def _cmd_init(args: argparse.Namespace, layout: StorageLayout) -> int:
@@ -116,6 +141,186 @@ def _cmd_bridge(args: argparse.Namespace, layout: StorageLayout) -> int:
     return OK
 
 
+def _cmd_identity(args: argparse.Namespace, _layout: StorageLayout) -> int:
+    ident = detect_runtime(explicit_as=args.as_address)
+    if args.json:
+        _emit(ident.to_dict(), as_json=True)
+    else:
+        print(
+            f"runtime={ident.runtime} session_id={ident.session_id or '-'} "
+            f"verified={ident.verified} shared_host={ident.shared_host} address={ident.address or '-'}"
+        )
+    return OK
+
+
+def _cmd_handoff(args: argparse.Namespace, layout: StorageLayout) -> int:
+    sub = args.handoff_cmd
+    if sub == "new":
+        ident = detect_runtime()
+        meta = create_handoff(
+            layout,
+            args.title,
+            goal=args.goal,
+            next_step=args.next_step,
+            repo=args.repo,
+            decisions=args.decision or [],
+            blockers=args.blocker or [],
+            runtime=args.runtime or ident.runtime,
+            status=args.status,
+        )
+        if args.json:
+            _emit(meta, as_json=True)
+        else:
+            print(f"Created {meta['id']}: {meta['title']} ({meta['_file']})")
+        return OK
+
+    if sub == "list":
+        items = list_handoffs(layout, open_only=args.open_only)
+        if args.json:
+            _emit({"handoffs": items}, as_json=True)
+            return OK
+        if not items:
+            print("No handoffs found.")
+            return OK
+        for item in items:
+            print(f"{item['id']} [{item['status']}] ({item.get('last_runtime', 'unknown')}) {item['title']}")
+        return OK
+
+    if sub == "show":
+        meta = get_handoff(layout, args.id)
+        if meta is None:
+            print(f"Handoff not found: {args.id}", file=sys.stderr)
+            return BUSY
+        if args.json:
+            _emit(meta, as_json=True)
+        else:
+            print(Path(meta["_file"]).read_text(encoding="utf-8"))
+        return OK
+
+    if sub == "update":
+        ident = detect_runtime()
+        try:
+            meta = update_handoff(
+                layout,
+                args.id,
+                status=args.status,
+                goal=args.goal,
+                next_step=args.next_step,
+                add_decision=args.decision,
+                add_blocker=args.blocker,
+                clear_blockers=args.clear_blockers,
+                note=args.note,
+                runtime=args.runtime or (ident.runtime if ident.runtime != "unknown" else None),
+            )
+        except KeyError as exc:
+            print(str(exc), file=sys.stderr)
+            return BUSY
+        if args.json:
+            _emit(meta, as_json=True)
+        else:
+            print(f"Updated {meta['id']} [{meta['status']}]")
+        return OK
+
+    if sub == "resume":
+        target = "clipboard" if args.copy else args.target
+        try:
+            res = resume_handoff(layout, args.id, target=target, dry_run=args.dry_run)
+        except (KeyError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return BUSY
+        if args.json:
+            _emit(res, as_json=True)
+            return OK if res.get("ok") else BUSY
+        if res.get("message"):
+            print(res["message"], file=sys.stderr)
+        if res.get("packet") and not res.get("launched"):
+            print(res["packet"], end="")
+        return OK if res.get("ok") else BUSY
+
+    return USAGE_ERROR
+
+
+def _resolve_session_box(args: argparse.Namespace) -> tuple[str, str]:
+    explicit = getattr(args, "session", None) or getattr(args, "as_address", None)
+    if explicit:
+        return parse_address(explicit)
+    ident = detect_runtime()
+    if ident.runtime != "unknown" and ident.session_id:
+        return ident.runtime, ident.session_id
+    raise ValueError("Cannot resolve session inbox automatically; pass --session <runtime>:<id>.")
+
+
+def _cmd_inbox(args: argparse.Namespace, layout: StorageLayout) -> int:
+    sub = args.inbox_cmd
+    try:
+        if sub == "send":
+            sender = detect_runtime(explicit_as=args.as_address)
+            env, created = send_message(
+                layout,
+                sender=sender,
+                to=args.to,
+                body=_load_body(args.body),
+                msg_type=args.msg_type,
+                correlation_id=args.correlation,
+                reply_to=args.reply_to,
+                idempotency_key=args.idempotency,
+                ttl_seconds=args.ttl,
+            )
+            if args.json:
+                _emit({"created": created, "envelope": env}, as_json=True)
+            else:
+                tag = "sent" if created else "duplicate"
+                print(f"{tag} {env['message_id']} to={env['to']} type={env['type']}")
+            return OK
+
+        if sub == "read":
+            rt, sid = _resolve_session_box(args)
+            msgs = read_messages(layout, runtime=rt, session_id=sid, unread_only=args.unread)
+            if args.json:
+                _emit({"session": f"{rt}:{sid}", "messages": msgs}, as_json=True)
+                return OK
+            if not msgs:
+                print(f"Inbox {rt}:{sid} is empty.")
+                return OK
+            for m in msgs:
+                sender_addr = (m.get("from") or {}).get("address") or "unknown"
+                state = "acked" if m.get("acked") else "unread"
+                print(f"[{state}] {m['message_id']} from={sender_addr} type={m['type']} body={m['body']}")
+            return OK
+
+        if sub == "ack":
+            rt, sid = _resolve_session_box(args)
+            env = ack_message(layout, runtime=rt, session_id=sid, message_id=args.message_id)
+            if args.json:
+                _emit({"acked": True, "envelope": env}, as_json=True)
+            else:
+                print(f"acked {env['message_id']}")
+            return OK
+
+        if sub == "reply":
+            rt, sid = _resolve_session_box(args)
+            sender = detect_runtime(explicit_as=args.as_address or f"{rt}:{sid}")
+            env, created = reply_message(
+                layout,
+                sender=sender,
+                runtime=rt,
+                session_id=sid,
+                message_id=args.message_id,
+                body=_load_body(args.body),
+                msg_type=args.msg_type,
+            )
+            if args.json:
+                _emit({"created": created, "envelope": env}, as_json=True)
+            else:
+                print(f"replied {env['message_id']} to={env['to']}")
+            return OK
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return BUSY
+
+    return USAGE_ERROR
+
+
 def _cmd_lock(args: argparse.Namespace, layout: StorageLayout) -> int:
     sub = args.lock_cmd
     if sub == "acquire":
@@ -129,12 +334,7 @@ def _cmd_lock(args: argparse.Namespace, layout: StorageLayout) -> int:
         )
         if args.json:
             _emit(
-                {
-                    "ok": res.ok,
-                    "message": res.message,
-                    "lock": res.lock,
-                    "conflicts": res.conflicts,
-                },
+                {"ok": res.ok, "message": res.message, "lock": res.lock, "conflicts": res.conflicts},
                 as_json=True,
             )
         else:
@@ -179,6 +379,15 @@ def _cmd_lock(args: argparse.Namespace, layout: StorageLayout) -> int:
             session_id=args.session,
         )
 
+    return USAGE_ERROR
+
+
+def _cmd_mcp(args: argparse.Namespace, layout: StorageLayout) -> int:
+    if args.mcp_cmd == "serve":
+        return serve_stdio(layout)
+    if args.mcp_cmd == "config":
+        print(render_mcp_client_config(args.client), end="")
+        return OK
     return USAGE_ERROR
 
 
@@ -228,6 +437,88 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--gui", dest="client", choices=["all", "claude", "chatgpt", "gemini"], default="all")
     p_br.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # identity
+    p_id = sub.add_parser("identity", help="Show detected agent runtime and session identity.")
+    p_id.add_argument("--as", dest="as_address", default=None, help="Explicit `<runtime>:<session_id>` declaration.")
+    p_id.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    # handoff
+    p_ho = sub.add_parser("handoff", help="Create, update, inspect, and resume cross-provider handoffs.")
+    ho_sub = p_ho.add_subparsers(dest="handoff_cmd", required=True)
+
+    p_hn = ho_sub.add_parser("new", help="Create a new handoff.")
+    p_hn.add_argument("title", help="Short task title.")
+    p_hn.add_argument("--goal", default="", help="Task objective.")
+    p_hn.add_argument("--next", dest="next_step", default="", help="Next concrete step.")
+    p_hn.add_argument("--repo", default=None, help="Optional Git repository path to snapshot.")
+    p_hn.add_argument("--decision", action="append", default=[], help="Record a key decision (repeatable).")
+    p_hn.add_argument("--blocker", action="append", default=[], help="Record a blocker (repeatable).")
+    p_hn.add_argument("--runtime", default=None, help="Explicit runtime label.")
+    p_hn.add_argument("--status", choices=VALID_STATUSES, default="ready")
+    p_hn.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_hl = ho_sub.add_parser("list", help="List handoffs.")
+    p_hl.add_argument("--open", dest="open_only", action="store_true", help="Only show open handoffs.")
+    p_hl.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_hs = ho_sub.add_parser("show", help="Show a handoff by ID.")
+    p_hs.add_argument("id", help="Handoff ID (e.g. H-001).")
+    p_hs.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_hu = ho_sub.add_parser("update", help="Update an existing handoff.")
+    p_hu.add_argument("id", help="Handoff ID (e.g. H-001).")
+    p_hu.add_argument("--status", choices=VALID_STATUSES, default=None)
+    p_hu.add_argument("--goal", default=None)
+    p_hu.add_argument("--next", dest="next_step", default=None)
+    p_hu.add_argument("--decision", default=None, help="Append a decision.")
+    p_hu.add_argument("--blocker", default=None, help="Append a blocker.")
+    p_hu.add_argument("--clear-blockers", action="store_true")
+    p_hu.add_argument("--note", default=None, help="Append a work-log note.")
+    p_hu.add_argument("--runtime", default=None)
+    p_hu.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_hr = ho_sub.add_parser("resume", help="Build a resume packet or launch a target CLI.")
+    p_hr.add_argument("id", help="Handoff ID (e.g. H-001).")
+    p_hr.add_argument("--target", choices=["prompt", "clipboard", "claude", "codex", "gemini", "agy"], default="prompt")
+    p_hr.add_argument("--copy", action="store_true", help="Shorthand for --target clipboard.")
+    p_hr.add_argument("--dry-run", action="store_true", help="Preview launch without executing.")
+    p_hr.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    # inbox
+    p_in = sub.add_parser("inbox", help="Durable file-based cross-agent messaging.")
+    in_sub = p_in.add_subparsers(dest="inbox_cmd", required=True)
+
+    p_is = in_sub.add_parser("send", help="Send a message to `<runtime>:<session_id>`.")
+    p_is.add_argument("--to", required=True, help="Target address `<runtime>:<session_id>`.")
+    p_is.add_argument("--body", required=True, help="Message text, `@file`, or `-` for stdin.")
+    p_is.add_argument("--type", dest="msg_type", default="message")
+    p_is.add_argument("--as", dest="as_address", default=None, help="Explicit sender `<runtime>:<id>`.")
+    p_is.add_argument("--correlation", default=None)
+    p_is.add_argument("--reply-to", default=None)
+    p_is.add_argument("--idempotency", default=None)
+    p_is.add_argument("--ttl", type=int, default=None, help="Optional TTL in seconds.")
+    p_is.add_argument("--json", action="store_true")
+
+    p_ir = in_sub.add_parser("read", help="Read messages from a session inbox.")
+    p_ir.add_argument("--session", default=None, help="Target session `<runtime>:<id>` (default: detected).")
+    p_ir.add_argument("--as", dest="as_address", default=None)
+    p_ir.add_argument("--unread", action="store_true", help="Only show unacknowledged messages.")
+    p_ir.add_argument("--json", action="store_true")
+
+    p_ia = in_sub.add_parser("ack", help="Acknowledge a message.")
+    p_ia.add_argument("message_id")
+    p_ia.add_argument("--session", default=None)
+    p_ia.add_argument("--as", dest="as_address", default=None)
+    p_ia.add_argument("--json", action="store_true")
+
+    p_irep = in_sub.add_parser("reply", help="Reply to a received message.")
+    p_irep.add_argument("message_id")
+    p_irep.add_argument("--body", required=True)
+    p_irep.add_argument("--type", dest="msg_type", default="reply")
+    p_irep.add_argument("--session", default=None)
+    p_irep.add_argument("--as", dest="as_address", default=None)
+    p_irep.add_argument("--json", action="store_true")
+
     # lock
     p_lock = sub.add_parser("lock", help="Real mutual-exclusion scope locks (flock).")
     lock_sub = p_lock.add_subparsers(dest="lock_cmd", required=True)
@@ -257,6 +548,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--session", default=None, help="Optional session identifier.")
     p_ex.add_argument("exec_cmd", nargs="*", metavar="COMMAND", help="Command to execute (prefix with --).")
 
+    # mcp
+    p_mcp = sub.add_parser("mcp", help="Zero-dependency stdio MCP server and client config generator.")
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_cmd", required=True)
+    mcp_sub.add_parser("serve", help="Run the Fulcrum MCP server over stdio.")
+    p_mc = mcp_sub.add_parser("config", help="Print MCP config snippet for GUI/CLI clients.")
+    p_mc.add_argument("client", choices=["json", "claude", "chatgpt", "gemini", "agy", "codex"], default="json", nargs="?")
+
     return parser
 
 
@@ -280,7 +578,11 @@ def main(argv: list[str] | None = None) -> int:
         "heal": _cmd_heal,
         "policy": _cmd_policy,
         "bridge": _cmd_bridge,
+        "identity": _cmd_identity,
+        "handoff": _cmd_handoff,
+        "inbox": _cmd_inbox,
         "lock": _cmd_lock,
+        "mcp": _cmd_mcp,
     }
     handler = dispatch.get(args.command)
     if handler is None:

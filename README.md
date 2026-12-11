@@ -6,12 +6,12 @@ Lightweight, self-healing multi-provider coordination for AI coding agents acros
 
 Switching between providers mid-task or running two agents in parallel on the same repository usually breaks down in four ways:
 
-1. **Fragmented rules:** every tool wants its own instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, Custom Instructions) and they drift apart.
+1. **Fragmented rules:** every tool expects its own instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, Custom Instructions) and they drift apart.
 2. **Lost context on provider switch:** moving from Codex to Gemini or Claude forces you to re-explain goals, decisions, and repository state.
-3. **Concurrent write collisions:** two agents editing the same repo or shared file step on each other.
+3. **Concurrent write collisions:** two agents editing the same repository or shared file step on each other.
 4. **Upstream churn:** agent CLIs and desktop apps constantly change config paths and flags.
 
-Fulcrum solves these with **one small, locked `~/AGENTS.md`**, **file-based primitives (zero daemons, zero databases, Python 3.10+ stdlib)**, and **self-healing diagnostics (`fulcrum doctor --heal`)**.
+Fulcrum solves these with **one small, locked `~/AGENTS.md`**, **file-based primitives (zero daemons, zero databases, Python 3.10+ stdlib)**, **three thin interfaces over one core (CLI, stdio MCP server, and clipboard/prompt bridge)**, and **self-healing diagnostics (`fulcrum doctor --heal`)**.
 
 ## Quickstart (Linux & macOS)
 
@@ -21,30 +21,50 @@ fulcrum init
 fulcrum doctor
 ```
 
-If an upstream app update breaks a bridge, changes permissions, or leaves stale locks behind:
+### 1. Switch providers mid-task without losing context
+
+```bash
+# In Codex or Claude Code:
+fulcrum handoff new "Refactor auth middleware" \
+  --repo . \
+  --goal "Move JWT verification to shared guard" \
+  --next "Update middleware tests and run pytest"
+
+# Continue in Gemini, Claude, Codex, or paste into any web/desktop GUI:
+fulcrum handoff resume H-001 --copy
+fulcrum handoff resume H-001 --target gemini
+```
+
+### 2. Run multiple agents in parallel safely
+
+```bash
+# Real mutual exclusion via flock (auto-releases if the owning process dies):
+fulcrum lock exec ./repo --reason "apply migration" -- pytest -q
+
+# Durable cross-agent messaging (no daemon, payloads treated strictly as data):
+fulcrum inbox send --to gemini:sess-42 --body "PR #12 ready for review"
+fulcrum inbox read --session gemini:sess-42 --unread
+```
+
+### 3. Connect GUI clients (Claude Desktop, Codex Desktop, Antigravity, ChatGPT)
+
+```bash
+# Generate MCP server config for JSON-based clients or Codex TOML:
+fulcrum mcp config json
+fulcrum mcp config codex
+
+# Or generate copy-ready instruction snippets for web GUIs (Projects, Custom Instructions, Gems):
+fulcrum bridge --gui
+```
+
+### 4. Self-heal after upstream app updates
 
 ```bash
 fulcrum heal --dry-run
 fulcrum heal
 ```
 
-For web/desktop GUIs without shell access (ChatGPT, Claude Desktop/Web, Gemini Gems):
-
-```bash
-fulcrum bridge --gui
-```
-
-To guard shared writes when running multiple agents in parallel:
-
-```bash
-fulcrum lock exec ./repo --reason "apply migration" -- pytest -q
-```
-
-## Roadmap (v0.1.0)
-
-- [x] **Phase 1:** Global `AGENTS.md` + `AGENTS_LEARNINGS.md` templates, declarative self-healing adapters (`adapters.json` override + live CLI probing), `init` / `doctor` / `heal` / `policy` / `bridge`, and real `flock` scope locks (`lock acquire|release|exec|status`).
-- [ ] **Phase 2:** Cross-provider handoffs (`handoff new|update|list|show|resume` for CLI & clipboard/prompt) and durable cross-agent messaging (`inbox send|read|ack|reply`) with process-tree runtime identity.
-- [ ] **Phase 3:** Zero-dependency stdio MCP server (`fulcrum mcp`) for GUI clients (Claude Desktop, Codex Desktop, Antigravity, ChatGPT Desktop).
+If a vendor changes a bridge path or binary name before a new Fulcrum release, patch `~/.config/fulcrum/adapters.json` and re-run `fulcrum heal`.
 
 ## License
 
