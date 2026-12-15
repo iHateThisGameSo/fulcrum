@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -153,7 +154,7 @@ def rebuild_index(layout: StorageLayout) -> dict[str, Any]:
         return _rebuild_index(layout)
 
 
-def _rebuild_index(layout: StorageLayout) -> dict[str, Any]:
+def _scan_handoffs(layout: StorageLayout) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     max_num = 0
     for path in sorted(layout.handoffs_dir.glob("H-*.md")):
@@ -174,7 +175,11 @@ def _rebuild_index(layout: StorageLayout) -> dict[str, Any]:
                 "file": path.name,
             }
         )
-    index = {"schema_version": 1, "next_number": max_num + 1, "items": items}
+    return {"schema_version": 1, "next_number": max_num + 1, "items": items}
+
+
+def _rebuild_index(layout: StorageLayout) -> dict[str, Any]:
+    index = _scan_handoffs(layout)
     idx_path = layout.handoffs_dir / "index.json"
     encoded = json.dumps(index, indent=2, sort_keys=True) + "\n"
     try:
@@ -248,6 +253,50 @@ def list_handoffs(layout: StorageLayout, *, open_only: bool = False) -> list[dic
     if open_only:
         items = [i for i in items if i.get("status") in OPEN_STATUSES]
     return items
+
+
+_CONTINUE_PREFIX = re.compile(r"^(?:continua|continue|continuar|retoma|retome|retomar|resume)(?: |$)")
+_HANDOFF_PREFIX = re.compile(r"^(?:(?:o|um|the|a) )?handoff(?: |$)(?:(?:de|do|da|sobre|of|on|about)(?: |$))?")
+_HANDOFF_NUMBER = re.compile(r"(?:h[ -]?)?([0-9]+)")
+
+
+def _normalize_reference(value: str) -> str:
+    folded = unicodedata.normalize("NFKD", value.casefold())
+    unaccented = "".join(char for char in folded if not unicodedata.combining(char))
+    return " ".join(unaccented.split())
+
+
+def resolve_handoff(layout: StorageLayout, reference: str = "") -> dict[str, Any]:
+    """Resolve an ID or find an open handoff by title without writing state."""
+    query = _normalize_reference(reference).strip(' ?!.“”"')
+    query = _CONTINUE_PREFIX.sub("", query, count=1)
+    query = _HANDOFF_PREFIX.sub("", query, count=1).strip(' “ ”"')
+    number = _HANDOFF_NUMBER.fullmatch(query)
+    if number:
+        digits = number.group(1).lstrip("0")
+        if digits:
+            handoff_id = f"H-{digits.zfill(3)}"
+            if get_handoff(layout, handoff_id) is not None:
+                return {"status": "resolved", "id": handoff_id}
+        return {"status": "not_found", "message": f"No handoff with reference {reference!r}."}
+
+    candidates = [item for item in _scan_handoffs(layout)["items"] if item["status"] in OPEN_STATUSES]
+    if query:
+        titles = [(item, _normalize_reference(item["title"])) for item in candidates]
+        exact = [item for item, title in titles if title == query]
+        pattern = re.compile(rf"(?<!\w){re.escape(query)}(?!\w)")
+        candidates = exact or [item for item, title in titles if pattern.search(title)]
+
+    if len(candidates) == 1:
+        return {"status": "resolved", "id": candidates[0]["id"]}
+    if not candidates:
+        message = f"No open handoff matches {reference!r}." if query else "No open handoffs."
+        return {"status": "not_found", "message": message}
+    return {
+        "status": "ambiguous",
+        "message": "Several open handoffs match. Choose one by ID.",
+        "candidates": [{key: item[key] for key in ("id", "title", "status")} for item in candidates],
+    }
 
 
 def update_handoff(
@@ -362,7 +411,8 @@ def build_resume_packet(
     parts.extend(
         [
             "",
-            f"When you finish or switch providers, update `{meta['id']}` via `fulcrum handoff update {meta['id']} ...` (or MCP `handoff_update`).",
+            "At a significant checkpoint, suggest updating this handoff with the outcome, evidence, and next step.",
+            "Suggest a checkpoint for a verified result, decision, blocker, or transfer. Wait for the user to request any update.",
         ]
     )
     return "\n".join(parts) + "\n"
@@ -391,13 +441,18 @@ def resume_handoff(
     *,
     target: str = "prompt",
     dry_run: bool = False,
+    include_learnings: bool = True,
 ) -> dict[str, Any]:
-    """Resume a handoff via prompt, clipboard, or an installed agent CLI."""
-    packet = build_resume_packet(layout, handoff_id)
+    """Resolve a handoff and resume it via prompt, clipboard, or an agent CLI."""
     tgt = target.strip().lower()
+    resolution = resolve_handoff(layout, handoff_id)
+    if resolution["status"] != "resolved":
+        return {"ok": False, "target": tgt, "launched": False, **resolution}
 
+    resolved_id = resolution["id"]
+    packet = build_resume_packet(layout, resolved_id, include_learnings=include_learnings)
     if tgt == "prompt":
-        return {"ok": True, "target": "prompt", "packet": packet, "launched": False}
+        return {"ok": True, "id": resolved_id, "target": "prompt", "packet": packet, "launched": False}
 
     if tgt == "clipboard":
         if dry_run:

@@ -31,6 +31,8 @@ def test_runtime_aliases_and_session_id_validation() -> None:
     assert normalize_runtime("claude-code") == "claude"
     assert normalize_runtime("codex-cli") == "codex"
     assert parse_address("antigravity:sess_01.a-b") == ("agy", "sess_01.a-b")
+    assert normalize_runtime("grok-bot") == "grok"
+    assert parse_address("grok:fixture-delta") == ("grok", "fixture-delta")
 
     with pytest.raises(ValueError):
         validate_session_id("../escape")
@@ -48,7 +50,7 @@ def test_detect_runtime_explicit_as_and_env_fallback() -> None:
     assert explicit.address == "gemini:g-123"
 
     env_only = detect_runtime(env={"GEMINI_SESSION_ID": "gem-42"})
-    assert env_only.runtime in ("gemini", "agy", "claude", "codex")
+    assert env_only.runtime in ("gemini", "agy", "claude", "codex", "grok")
 
 
 def test_inbox_send_idempotency_read_ack_reply(tmp_path: Path) -> None:
@@ -146,3 +148,22 @@ def test_send_can_retry_an_expired_idempotency_key(tmp_path: Path) -> None:
     assert created
     assert retried["message_id"] != original["message_id"]
     assert read_messages(layout, runtime="agy", session_id="recipient") == [retried]
+
+
+def test_grok_runtime_explicit_env_and_inbox_roundtrip(tmp_path: Path) -> None:
+    explicit = detect_runtime(explicit_as="grok:fixture-delta")
+    assert explicit.runtime == "grok"
+    assert explicit.session_id == "fixture-delta"
+    assert explicit.verified is False
+    assert explicit.address == "grok:fixture-delta"
+
+    env_only = detect_runtime(env={"GROK_SESSION_ID": "fixture-bravo"}, max_depth=0)
+    assert env_only.address == "grok:fixture-bravo"
+    assert env_only.verified is False
+
+    layout = _layout(tmp_path)
+    sent, created = send_message(layout, sender=explicit, to="grok:fixture-delta", body="note", msg_type="note")
+    assert created is True
+    assert [m["message_id"] for m in read_messages(layout, runtime="grok", session_id="fixture-delta")] == [sent["message_id"]]
+    ack_message(layout, runtime="grok", session_id="fixture-delta", message_id=sent["message_id"])
+    assert read_messages(layout, runtime="grok", session_id="fixture-delta", unread_only=True) == []

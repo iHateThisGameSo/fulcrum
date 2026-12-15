@@ -2,6 +2,10 @@
 
 Lightweight, self-healing multi-provider coordination for AI coding agents across **CLI** and **GUI** clients (**Claude**, **Codex / ChatGPT**, and **Gemini / Antigravity**).
 
+## Version 0.2.0
+
+The optional Linux [session bus](docs/session-bus.md) adds signed deliveries, linked replies, receipts and delivery tracing. The [Mewie adapter](docs/mewie.md) keeps the external account's signing key outside the broker. See [release notes](CHANGELOG.md) for supported transports and limits.
+
 ## Why Fulcrum?
 
 Switching between providers mid-task or running two agents in parallel on the same repository usually breaks down in four ways:
@@ -11,15 +15,19 @@ Switching between providers mid-task or running two agents in parallel on the sa
 3. **Concurrent write collisions:** two agents editing the same repository or shared file step on each other.
 4. **Upstream churn:** agent CLIs and desktop apps constantly change config paths and flags.
 
-Fulcrum solves these with **one small, locked `~/AGENTS.md`**, **file-based primitives (zero daemons, zero databases, Python 3.10+ stdlib)**, **three thin interfaces over one core (CLI, stdio MCP server, and clipboard/prompt bridge)**, and **self-healing diagnostics (`fulcrum doctor --heal`)**.
+Fulcrum solves these with **one small, locked `~/AGENTS.md`**, **file-based handoffs and locks (Python 3.10+)**, **three thin interfaces over one core (CLI, stdio MCP server, and clipboard/prompt bridge)**, and **self-healing diagnostics (`fulcrum doctor --heal`)**.
 
-## Quickstart (Linux & macOS)
+## Core quickstart (Linux and macOS)
+
+From a checkout of the revision you intend to use:
 
 ```bash
-pipx install fulcrum-agents   # or: uv tool install fulcrum-agents
+pipx install .
 fulcrum init
 fulcrum doctor
 ```
+
+On Linux, install `pipx install ".[bus]"` from that checkout for the optional signed messaging and session enrollment commands. See the [conversation bus guide](docs/session-bus.md) for Linux requirements and the [notifier guide](docs/notify.md) for the available wake adapters and their receipts.
 
 ### 1. Switch providers mid-task without losing context
 
@@ -33,7 +41,12 @@ fulcrum handoff new "Refactor auth middleware" \
 # Continue in Gemini, Claude, Codex, or paste into any web/desktop GUI:
 fulcrum handoff resume H-001 --copy
 fulcrum handoff resume H-001 --target gemini
+fulcrum handoff resume continua H 1
+fulcrum handoff resume "continua o handoff de auth middleware"
+fulcrum handoff resolve "auth middleware" --json
 ```
+
+In a connected agent, say “continua H 1” or “continua o handoff de auth middleware”. The MCP `handoff_resume` tool accepts the phrase directly. Topic lookup considers open handoff titles, ignores case and accents, and asks you to choose by ID if several titles match. At significant checkpoints the packet suggests an update for you to approve.
 
 ### 2. Run multiple agents in parallel safely
 

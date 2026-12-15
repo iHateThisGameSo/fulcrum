@@ -1,0 +1,15 @@
+[Unit]
+Description=Fulcrum authenticated conversation broker
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/fulcrum-broker
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+TasksMax=40
+
+[Install]
+WantedBy=default.target
