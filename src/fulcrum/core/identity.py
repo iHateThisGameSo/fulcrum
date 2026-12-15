@@ -1,6 +1,6 @@
 """Runtime identity detection and canonical session addressing.
 
-Detects the current coding agent runtime (`claude`, `codex`, `gemini`, `agy`)
+Detects the current coding agent runtime (`claude`, `codex`, `gemini`, `agy`, `grok`)
 from the process tree (Linux `/proc` and macOS `ps`) and reads only the
 matching runtime's session environment variable. Supports explicit `--as`
 declarations for GUI/MCP clients with `verified=False`.
@@ -31,6 +31,10 @@ RUNTIME_ALIASES: dict[str, str] = {
     "agy-raw": "agy",
     "antigravity": "agy",
     "antigravity-cli": "agy",
+    "grok": "grok",
+    "grok-bot": "grok",
+    "grokbot": "grok",
+    "muse": "muse",
     "human": "human",
 }
 
@@ -39,6 +43,7 @@ ENV_VARS_BY_RUNTIME: dict[str, tuple[str, ...]] = {
     "codex": ("CODEX_SESSION_ID", "CODEX_THREAD_ID"),
     "gemini": ("GEMINI_SESSION_ID",),
     "agy": ("AGY_CONVERSATION_ID", "AGY_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"),
+    "grok": ("GROK_SESSION_ID",),
 }
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -151,6 +156,9 @@ def _classify_process(comm: str, cmdline: str) -> tuple[str | None, bool]:
         return "codex", False
     if base == "gemini" or "@google/gemini-cli" in lower_cmd:
         return "gemini", False
+    if base == "grok-bot":
+        # All Grok Bot assistants share one desktop host process, so identity is unverified.
+        return "grok", True
     return None, False
 
 
@@ -197,6 +205,11 @@ def detect_runtime(
 
     if detected_runtime is not None:
         sid: str | None = None
+        if detected_runtime == "codex":
+            ids = {environ.get(k, "").strip() for k in ENV_VARS_BY_RUNTIME["codex"]} - {""}
+            if len(ids) > 1:
+                return RuntimeIdentity(host_id, "codex", None, False, shared_host, matched_pid,
+                                       "Conflicting native Codex session identifiers")
         for var in ENV_VARS_BY_RUNTIME.get(detected_runtime, ()):
             raw = environ.get(var, "").strip()
             if raw:

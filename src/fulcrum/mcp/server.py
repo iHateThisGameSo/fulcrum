@@ -18,10 +18,11 @@ from typing import Any, BinaryIO
 
 from fulcrum import __version__
 from fulcrum.core.handoff import (
-    build_resume_packet,
     create_handoff,
     get_handoff,
     list_handoffs,
+    resolve_handoff,
+    resume_handoff,
     update_handoff,
 )
 from fulcrum.core.identity import detect_runtime, parse_address
@@ -108,15 +109,37 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "handoff_resolve",
+        "description": "Find a Fulcrum handoff by ID or open topic. Pass the user's reference verbatim. "
+                       "If ambiguous, ask the user to pick a returned ID.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {"reference": {"type": "string", "description": "A handoff ID, topic, or natural request."}},
+        },
+    },
+    {
         "name": "handoff_resume",
-        "description": "Build a compact resume context packet for a handoff ID.",
+        "description": "Use when the user asks to continue a Fulcrum handoff, such as 'continua H 12' or "
+                       "'continua o handoff de [assunto]'. Pass the request verbatim and ask the user if ambiguous. "
+                       "Resuming is read-only. Suggest an update only at a significant checkpoint.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "id": {"type": "string"},
+                "id": {"type": "string", "description": "Handoff ID, topic, or natural request. Omit for the sole open handoff."},
                 "include_learnings": {"type": "boolean", "default": True},
             },
-            "required": ["id"],
         },
     },
     {
@@ -255,13 +278,18 @@ def call_tool(layout: StorageLayout, name: str, arguments: dict[str, Any]) -> di
             runtime=args.get("runtime"),
         )
 
+    if name == "handoff_resolve":
+        return resolve_handoff(layout, str(args.get("reference", "")))
+
     if name == "handoff_resume":
-        packet = build_resume_packet(
+        result = resume_handoff(
             layout,
-            str(args["id"]),
+            str(args.get("id", "")),
             include_learnings=bool(args.get("include_learnings", True)),
         )
-        return {"id": str(args["id"]).upper(), "packet": packet}
+        if result["ok"]:
+            return {"id": result["id"], "packet": result["packet"]}
+        return result
 
     if name == "lock_status":
         return {"locks": list_active_locks(layout, scope_filter=args.get("path"))}

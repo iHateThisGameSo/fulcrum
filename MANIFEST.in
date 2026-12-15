@@ -1,0 +1,6 @@
+include CHANGELOG.md CONTRIBUTING.md
+recursive-include docs *.md
+recursive-include contrib *.py *.json *.c *.sh *.timer *.service
+recursive-include integrations *.service *.py
+recursive-include tests *.py
+recursive-include ci *.sh *.txt

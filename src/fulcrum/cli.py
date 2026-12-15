@@ -14,6 +14,7 @@ from fulcrum.core.handoff import (
     create_handoff,
     get_handoff,
     list_handoffs,
+    resolve_handoff,
     resume_handoff,
     update_handoff,
 )
@@ -221,23 +222,39 @@ def _cmd_handoff(args: argparse.Namespace, layout: StorageLayout) -> int:
             print(f"Updated {meta['id']} [{meta['status']}]")
         return OK
 
+    if sub == "resolve":
+        resolution = resolve_handoff(layout, " ".join(args.reference))
+        if args.json:
+            _emit(resolution, as_json=True)
+        elif resolution["status"] == "resolved":
+            print(resolution["id"])
+        else:
+            _print_handoff_message(resolution)
+        return OK if resolution["status"] == "resolved" else BUSY
+
     if sub == "resume":
         target = "clipboard" if args.copy else args.target
         try:
-            res = resume_handoff(layout, args.id, target=target, dry_run=args.dry_run)
+            res = resume_handoff(layout, " ".join(args.reference), target=target, dry_run=args.dry_run)
         except (KeyError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return BUSY
         if args.json:
             _emit(res, as_json=True)
             return OK if res.get("ok") else BUSY
-        if res.get("message"):
-            print(res["message"], file=sys.stderr)
+        _print_handoff_message(res)
         if res.get("packet") and not res.get("launched"):
             print(res["packet"], end="")
         return OK if res.get("ok") else BUSY
 
     return USAGE_ERROR
+
+
+def _print_handoff_message(result: dict[str, Any]) -> None:
+    if result.get("message"):
+        print(result["message"], file=sys.stderr)
+    for candidate in result.get("candidates", []):
+        print(f"  {candidate['id']} {candidate['title']}", file=sys.stderr)
 
 
 def _resolve_session_box(args: argparse.Namespace) -> tuple[str, str]:
@@ -477,8 +494,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hu.add_argument("--runtime", default=None)
     p_hu.add_argument("--json", action="store_true", help="Emit JSON output.")
 
-    p_hr = ho_sub.add_parser("resume", help="Build a resume packet or launch a target CLI.")
-    p_hr.add_argument("id", help="Handoff ID (e.g. H-001).")
+    p_find = ho_sub.add_parser("resolve", help="Find a handoff by ID, title, or title fragment.")
+    p_find.add_argument("reference", nargs="*", help="Handoff reference, e.g. H 12 or a topic.")
+    p_find.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_hr = ho_sub.add_parser("resume", help="Resume a handoff by ID or topic, optionally launching a target CLI.")
+    p_hr.add_argument("reference", nargs="*", help="Handoff reference or natural request, e.g. 'continua H 12'.")
     p_hr.add_argument("--target", choices=["prompt", "clipboard", "claude", "codex", "gemini", "agy"], default="prompt")
     p_hr.add_argument("--copy", action="store_true", help="Shorthand for --target clipboard.")
     p_hr.add_argument("--dry-run", action="store_true", help="Preview launch without executing.")

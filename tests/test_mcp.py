@@ -25,7 +25,15 @@ def test_mcp_initialize_tools_list_and_end_to_end_calls(tmp_path: Path) -> None:
 
     list_resp = handle_request(layout, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert list_resp is not None
-    tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+    tools_by_name = {tool["name"]: tool for tool in list_resp["result"]["tools"]}
+    tool_names = set(tools_by_name)
+    for name in ("handoff_resolve", "handoff_resume"):
+        assert tools_by_name[name]["annotations"] == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
     assert {"policy_read", "doctor_run", "handoff_new", "handoff_resume", "lock_acquire", "lock_release", "inbox_send", "inbox_read", "inbox_ack"} <= tool_names
 
     # policy_read

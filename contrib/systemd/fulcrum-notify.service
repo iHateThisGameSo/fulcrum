@@ -1,0 +1,14 @@
+[Unit]
+Description=Fulcrum inbox notifier (no LLM, one poll cycle)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/fulcrum-notify
+TimeoutStartSec=45
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
