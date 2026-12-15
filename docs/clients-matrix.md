@@ -1,25 +1,38 @@
-# Client Compatibility Matrix (CLI & GUI)
+# Client capabilities in Fulcrum 0.2
 
-Fulcrum exposes one core library (`fulcrum.core`) through three thin surfaces so every major coding agent works without duplicating rules or locking you into a single vendor.
+[Quickstart](../README.md) · [Signed messaging](session-bus.md) · [Notifications](notify.md)
 
-## Supported Clients (v0.1, Linux & macOS)
+## Choose how to resume a task
 
-| Vendor | Client | Surface | Global Rules Bridge | Handoff & Resume | Scope Lock (`flock`) | Cross-Agent Inbox | Known Limits |
-|---|---|---|---|---|---|---|---|
-| **Anthropic** | Claude Code (CLI / IDE) | CLI (`fulcrum`) | Reads `~/AGENTS.md` directly | `fulcrum handoff new\|update\|resume` | `fulcrum lock acquire\|exec\|release` | `fulcrum inbox` + `CLAUDE_SESSION_ID` | Any `CLAUDE.md` in the directory or ancestor can shadow `AGENTS.md`; `fulcrum doctor` detects conflicts |
-| **Anthropic** | Claude Desktop (GUI) | MCP (`fulcrum mcp serve`) | `policy_read` MCP tool or Project Instructions | `handoff_*` MCP tools | `lock_*` MCP tools | `inbox_*` MCP tools | Requires adding `fulcrum mcp config json` to `claude_desktop_config.json` |
-| **Anthropic** | Claude Web (GUI) | Prompt & Clipboard | `fulcrum bridge --gui claude` in Project Instructions | `fulcrum handoff resume <ID> --copy` | User/CLI side | User/CLI side | Web UI has no local filesystem or stdio MCP access |
-| **OpenAI** | Codex CLI / Codex App | CLI (`fulcrum`) + optional MCP | `~/.codex/AGENTS.md` pointer bridge | `fulcrum handoff` or `--target codex` | `fulcrum lock` | `fulcrum inbox` + `CODEX_SESSION_ID` / `CODEX_THREAD_ID` | MCP config uses TOML (`fulcrum mcp config codex`) |
-| **OpenAI** | ChatGPT Desktop / Web (GUI) | MCP (where enabled) or Prompt/Clipboard | `fulcrum bridge --gui chatgpt` in Custom Instructions / Project | `fulcrum handoff resume <ID> --copy` or MCP | MCP or CLI side | MCP or CLI side | Web UI relies on clipboard/prompt packets |
-| **Google** | Gemini CLI | CLI (`fulcrum`) | `~/.gemini/GEMINI.md` pointer bridge | `fulcrum handoff` or `--target gemini` | `fulcrum lock` | `fulcrum inbox` + `GEMINI_SESSION_ID` | No native push wake-up transport; cooperative inbox polling |
-| **Google** | Antigravity (AGY IDE / CLI) | CLI + MCP (`fulcrum mcp serve`) | `~/.gemini/config/plugins/host-agent-policy/rules/AGENTS.md` pointer bridge | `fulcrum handoff` / MCP / `--copy` | `fulcrum lock` / MCP | `fulcrum inbox` + `AGY_CONVERSATION_ID` | Shared desktop `language_server` host marks identity as `shared_host=true`, `verified=false` |
-| **xAI** | Grok Bot (desktop assistant running shell commands) | CLI (`fulcrum`) | Reads `~/AGENTS.md` via the host | `fulcrum handoff --runtime grok:<name>` | `fulcrum lock` | `fulcrum inbox` + `GROK_SESSION_ID` or `--as grok:<name>` | All assistants share one `grok-bot` host process, so detected identity is `shared_host=true`, `verified=false`; pass `--as` explicitly |
-| **Google** | Gemini Web / Gems (GUI) | Prompt & Clipboard | `fulcrum bridge --gui gemini` | `fulcrum handoff resume <ID> --copy` | User/CLI side | User/CLI side | Web UI relies on clipboard/prompt packets |
+The core runs on Linux and macOS. A handoff stays on the machine where you created it. A client needs access to those files, a configured MCP connection, or a handoff you choose to share.
 
-## Self-Healing When Clients Change
+| Client | How to continue |
+| --- | --- |
+| Claude Code, Codex CLI, Gemini CLI, Antigravity CLI | Preview a launch with `fulcrum handoff resume H-001 --target codex --dry-run`. Supported targets include `claude`, `codex`, `gemini` and `agy`. |
+| Codex app and MCP clients | Generate configuration with `fulcrum mcp config codex` or `fulcrum mcp config json`. Review it before adding the server to the client. |
+| Claude, ChatGPT or Gemini in a browser | Use `fulcrum bridge --gui all` for instructions and `fulcrum handoff resume H-001 --copy` for the task. Review the clipboard before sharing it. |
+| Grok Bot with a local shell | Run `fulcrum handoff new "Review invoices" --runtime grok:example` to label a handoff. The label does not authenticate the session. |
+| MuseGadget | Use the optional [Mewie command](mewie.md) for the signed inbox. It does not launch a handoff. |
 
-Upstream tools frequently rename config files, move MCP paths, or alter CLI flags. Fulcrum handles this in three layers:
+## Signed bus and wake support
 
-1. **Live CLI Probing:** `fulcrum heal` (and `fulcrum doctor --probe`) probes installed binaries (`claude`, `codex`, `gemini`, `agy`) and caches observed versions and flags in `~/.local/state/fulcrum/runtime-probe.json`.
-2. **User Adapter Overrides:** Create or edit `~/.config/fulcrum/adapters.json` to override any client's `bridge_files`, `conflict_files`, `mcp_config_paths`, or `cli_binaries` immediately without waiting for a new Fulcrum release.
-3. **Safe Recovery:** `fulcrum heal` backs up modified files to `~/.local/state/fulcrum/backups/`, writes an audit receipt to `~/.local/state/fulcrum/heal-log.jsonl`, and never deletes unmanaged user files or conflicting `CLAUDE.md` files automatically.
+The Linux broker authenticates enrolled peers. CLI or MCP access to core features alone does not confer a signed identity. A shared MCP server cannot select another session's signing identity.
+
+| Destination | Setup | What a sender can expect |
+| --- | --- | --- |
+| Local Codex | Native startup hook and verified terminal | The queue may accept a notice before a turn starts. Check the receipt separately. |
+| Remote Codex | Requires a route to the owning host | No automatic durable-host routing. A locally unresolved thread may still exist remotely. |
+| Antigravity desktop | Native startup hook and broker-only GUI adapter | The adapter can forward a wake notice. A forwarded notice does not establish a reply. |
+| Antigravity CLI | Native startup hook | Enrollment is supported. Without a separate compatible endpoint the message waits in the inbox. |
+| Grok Bot | Bind the original conversation once | An optional HTTPS webhook can notify the receiver. Automatic first-turn confirmation is unverified. |
+| Mewie | Separate Linux account and restricted socket | Reads on request. Supports signed replies and acknowledgments, with no autonomous wake. |
+
+Other clients can still use the core handoff, lock and unsigned inbox interfaces. Broadcasts and self-messages queue silently.
+
+## Diagnose configuration drift
+
+1. Run `fulcrum doctor --probe` to inspect installed CLI capabilities.
+2. Preview proposed changes with `fulcrum heal --dry-run`. Review conflicts with existing client policy files.
+3. Apply approved repairs with `fulcrum heal`. Check the backups under `~/.local/state/fulcrum/backups/` and the receipt in `~/.local/state/fulcrum/heal-log.jsonl`.
+
+For nonstandard paths, use `~/.config/fulcrum/adapters.json` to override bridge files, conflict files, MCP config paths or executable names.

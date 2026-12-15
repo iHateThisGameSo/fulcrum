@@ -1,6 +1,26 @@
 # Fulcrum inbox notifier
 
-`fulcrum-notify` wakes agents that have unread Fulcrum messages. It is deterministic, stdlib only, and never calls an LLM. A systemd user timer runs one short cycle every 60 s. An idle cycle only lists the inbox directories and parses the few messages still unread, and costs about 50 ms.
+[Client capabilities](clients-matrix.md) · [Conversation bus](session-bus.md)
+
+The notifier checks for unread messages every 60 seconds when its systemd user timer is enabled. It does not invoke a model directly. A notification can start work in another service.
+
+## Choose one installation
+
+- **Package or pipx**. The package includes `fulcrum-notify`. Check its location with `command -v fulcrum-notify`. Review the [service](../contrib/systemd/fulcrum-notify.service) and [timer](../contrib/systemd/fulcrum-notify.timer) before installing them in your user systemd directory. Match the service executable to the installed path.
+- **Standalone checkout**. From a clean Git checkout, run `bash contrib/install-notify.sh`. It installs the committed revision and refuses existing launchers, release directories and unit files. Use `--enable` only after reviewing the configuration.
+
+## Inspect before enabling
+
+Configure `~/.config/fulcrum/notify.json` using the [available settings](../src/fulcrum/notify.py). Keep receiver details and signing material outside the repository.
+
+```bash
+fulcrum-notify --status
+fulcrum-notify --dry-run
+```
+
+Status includes unread counts and pending recipients excluded by `grok_names`. Dry-run can create the state directory and lock file. It skips delivery and leaves the notification ledger unchanged. After installing and reviewing both units, run `systemctl --user daemon-reload` and `systemctl --user enable --now fulcrum-notify.timer`. Inspect logs with `journalctl --user -u fulcrum-notify`.
+
+## Delivery behavior
 
 Each cycle reads `<state>/inbox/<runtime>/<session>/*.json` read-only, and announces only addresses enrolled in the session bus registry (`bus-v1/peers.json`, read-only; `recipients=all` ignores the registry). Envelope signatures are not verified: the notifier announces that mail exists, and the recipient verifies it with `fulcrum-bus read`. Each message id is announced once, recorded in `~/.local/state/fulcrum-notify/state.json` under a file lock. Self-sent, acked and expired messages are skipped. One optional reminder is sent for a message still unread after `reminder_seconds` (6 h, `0` disables it).
 
@@ -9,8 +29,6 @@ Each cycle reads `<state>/inbox/<runtime>/<session>/*.json` read-only, and annou
 - `agy:<uuid>`: broker-owned messages are handled by the broker so the Antigravity sidecar can verify the caller. The notifier only logs legacy Antigravity messages. The former `agy_wake` and `agy_socket` notifier settings no longer select an adapter. Configure the broker with `FULCRUM_AGY_SOCKET`.
 - The notifier skips queued broadcasts, self-addressed messages, legacy quiet messages and broker-owned wakes, including reminders. For signed direct Codex and Antigravity wakes, inspect the broker receipt with `fulcrum-bus wake-status MESSAGE_ID`. Legacy messages use `agent_grace_seconds` (600) and `agent_cooldown_seconds` (1800) to batch pending notifications by address. `preview_chars` controls how much of each body goes to the Grok webhook. The default of `0` sends no body preview.
 - First run: unread messages older than `fresh_seconds` (2 h) are only seeded, newer ones are announced.
-
-Commands: `fulcrum-notify --status` lists addresses, unread counts and pending messages excluded by the optional Grok recipient list in `excluded_by_grok_names`. `fulcrum-notify --dry-run` prints what would be sent and writes nothing. Optional config: `~/.config/fulcrum/notify.json` (keys in `DEFAULTS` of `src/fulcrum/notify.py`). Install with `contrib/install-notify.sh [--enable]`; logs go to `journalctl --user -u fulcrum-notify`.
 
 To request resumption on an existing Desktop-owned endpoint, first verify that the installed CLI supports `codex queue --resume`. Configure an absolute Unix socket with `FULCRUM_CODEX_SOCKET` and explicitly set `FULCRUM_CODEX_RESUME=1`. This mode refuses to fall back to a default daemon. A successful queue operation can still fail to resume a session. The broker records `resume_requested` and `stderr_present` on accepted resume requests without storing diagnostic text. Check for a matching turn and a signed reply separately. Never replay an accepted message based on a warning alone.
 
