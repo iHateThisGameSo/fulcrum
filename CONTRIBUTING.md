@@ -14,7 +14,7 @@ The optional signed bus requires Linux, cryptography and a user service. Its int
 ## Local Development
 
 ```bash
-git clone https://github.com/iHateThisGameSo/fulcrum.git
+git clone https://github.com/persiopucci/fulcrum.git
 cd fulcrum
 python3 -m pip install -e ".[dev]"
 PYTHONPATH=src python3 -m pytest -v tests
