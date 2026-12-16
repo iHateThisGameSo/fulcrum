@@ -38,9 +38,9 @@ fulcrum-notify = "fulcrum.notify:main"
 fulcrum-trace = "fulcrum.trace:main"
 
 [project.urls]
-Homepage = "https://github.com/iHateThisGameSo/fulcrum"
-Repository = "https://github.com/iHateThisGameSo/fulcrum"
-Issues = "https://github.com/iHateThisGameSo/fulcrum/issues"
+Homepage = "https://github.com/persiopucci/fulcrum"
+Repository = "https://github.com/persiopucci/fulcrum"
+Issues = "https://github.com/persiopucci/fulcrum/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
