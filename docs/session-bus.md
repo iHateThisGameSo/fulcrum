@@ -110,6 +110,10 @@ After a successful bind the client verifies the original conversation with the b
 
 Every route defaults to `legacy` until explicitly promoted. The broker records deliveries, acknowledgments, and linked replies into `<state>/bus-v1/dispatch.sqlite3` (WAL, mode `0600`) and wakes `fulcrum-events` over an `AF_UNIX` datagram socket (`events-wake.sock`), keeping network webhook delivery isolated from `fulcrum-bus.service`'s `RestrictAddressFamilies=AF_UNIX` sandbox. Use `fulcrum events routes` to inspect per-route modes, `fulcrum events dispatch-metrics` for read-only stage latencies and backlog counts, `fulcrum events set-mode ROUTE observe|active` for staged cutover, and `fulcrum events revert ROUTE` to restore `legacy` ownership cleanly.
 
+## Optional local triage (v0.4.0)
+
+Local triage runs out of process in `fulcrum-triage` (`contrib/systemd/fulcrum-triage.service`), defaults to `off` (unlinking `triage-feed.sock`), and never modifies delivery, acknowledgment, revocation, or retry decisions. When set to `observe` or opt-in `suggest` via `fulcrum triage set-mode`, post-persistence copies (`<= 2048` characters) are checked deterministically and optionally scored against loopback embedding/rerank endpoints (`127.0.0.1`) with strict schema validation, zero message/vector persistence, and automatic circuit breaking.
+
 ## Separate MuseGadget account
 
 Use the [Mewie setup](mewie.md) for `muse:mewie`. The ordinary enrollment command cannot generate its private key. The external account signs locally through a restricted socket and answers when called.

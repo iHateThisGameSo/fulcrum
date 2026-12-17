@@ -14,19 +14,48 @@ from fulcrum.events import EventDispatcher
 from fulcrum.events_adapters import VALID_ROUTES, DispatchTarget
 
 EVENTS_WAKE_SOCKET = "events-wake.sock"
+TRIAGE_FEED_SOCKET = "triage-feed.sock"
 
 
-def pulse_wake_socket(bus_root: Path) -> None:
+def pulse_wake_socket(bus_root: Path, *, dgram_sock: socket.socket | None = None) -> None:
     """Send a best-effort non-blocking wakeup byte to the event worker AF_UNIX datagram socket."""
     sock_path = bus_root / EVENTS_WAKE_SOCKET
     if not sock_path.is_socket():
         return
     try:
+        if dgram_sock is not None:
+            dgram_sock.sendto(b"w", str(sock_path))
+            return
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
             sock.setblocking(False)
             sock.sendto(b"w", str(sock_path))
     except OSError:
         pass
+
+
+def emit_triage_datagram(
+    bus_root: Path,
+    payload: dict[str, Any],
+    *,
+    dgram_sock: socket.socket | None = None,
+) -> bool:
+    """Best-effort non-blocking metadata tap to out-of-process triage (no-op unless active)."""
+    sock_path = bus_root / TRIAGE_FEED_SOCKET
+    if not sock_path.is_socket():
+        return False
+    try:
+        raw = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(raw) > 8192:
+            return False
+        if dgram_sock is not None:
+            dgram_sock.sendto(raw, str(sock_path))
+            return True
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(raw, str(sock_path))
+            return True
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def route_for_runtime_address(address: str, *, gemini_root: Path | None = None) -> str:
@@ -116,6 +145,17 @@ class BrokerEventsBridge:
         self.gemini_root: Path = bus.layout.home / ".gemini"
         self._lock = threading.RLock()
         self._disp: EventDispatcher | None = None
+        self._dgram_sock: socket.socket | None = None
+        self._triage_active: bool = False
+        self._triage_checked_at: float = -1.0
+
+    def _get_dgram_sock(self) -> socket.socket:
+        with self._lock:
+            if self._dgram_sock is None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+                self._dgram_sock = sock
+            return self._dgram_sock
 
     def _dispatcher(self) -> EventDispatcher:
         with self._lock:
@@ -128,6 +168,12 @@ class BrokerEventsBridge:
 
     def close(self) -> None:
         with self._lock:
+            if self._dgram_sock is not None:
+                try:
+                    self._dgram_sock.close()
+                except OSError:
+                    pass
+                self._dgram_sock = None
             if self._disp is not None:
                 self._disp.close()
                 self._disp = None
@@ -154,6 +200,7 @@ class BrokerEventsBridge:
         notification_policy: str,
         is_reply: bool = False,
         parent_id: str | None = None,
+        body: str | None = None,
     ) -> None:
         try:
             route = route_for_runtime_address(recipient, gemini_root=self.gemini_root)
@@ -185,12 +232,34 @@ class BrokerEventsBridge:
             signal=True,
             now=created_at_epoch,
         )
-        pulse_wake_socket(self.bus.root)
+        dgram_sock = self._get_dgram_sock()
+        pulse_wake_socket(self.bus.root, dgram_sock=dgram_sock)
+        if body is not None:
+            now_mono = time.monotonic()
+            if (now_mono - self._triage_checked_at) >= 0.05 or self._triage_checked_at < 0.0:
+                self._triage_active = (self.bus.root / TRIAGE_FEED_SOCKET).is_socket()
+                self._triage_checked_at = now_mono
+            if self._triage_active and not emit_triage_datagram(
+                self.bus.root,
+                {
+                    "message_id": message_id,
+                    "correlation_id": correlation_id,
+                    "sender": sender,
+                    "recipient": recipient,
+                    "body": body[:2048],
+                    "created_at_epoch": float(created_at_epoch),
+                    "expires_at_epoch": float(expires_at_epoch),
+                    "hop": int(hop),
+                    "awaiting_reply": expect_reply,
+                },
+                dgram_sock=dgram_sock,
+            ):
+                self._triage_active = False
 
     def on_ack(self, recipient: str, message_id: str) -> None:
         disp = self._dispatcher()
         disp.record_ack(message_id, recipient)
-        pulse_wake_socket(self.bus.root)
+        pulse_wake_socket(self.bus.root, dgram_sock=self._get_dgram_sock())
 
 
 def recover_signed_inbox(bus: Any, disp: EventDispatcher, *, now: float | None = None) -> int:

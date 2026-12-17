@@ -32,14 +32,14 @@ python -m pip wheel --no-deps --no-build-isolation --no-cache-dir -w "$work/out"
 python -m pip install --no-index --no-deps "$work/out/"*.whl
 python -m pip check
 python -c 'from importlib.metadata import version; import fulcrum; assert version("fulcrum-agents") == fulcrum.__version__'
-for cmd in fulcrum fulcrum-bus fulcrum-broker fulcrum-events fulcrum-notify fulcrum-trace; do "$cmd" --help >/dev/null; done
+for cmd in fulcrum fulcrum-bus fulcrum-broker fulcrum-events fulcrum-notify fulcrum-trace fulcrum-triage; do "$cmd" --help >/dev/null; done
 python -m pytest -p no:cacheprovider
 
 "${PYTHON312:-python3.12}" -m venv "$work/core-env"
 "$work/core-env/bin/python" -m pip install --no-index --no-deps "$work/out/"*.whl
 "$work/core-env/bin/python" -m pip check
 "$work/core-env/bin/fulcrum" --version >/dev/null
-for cmd in fulcrum fulcrum-bus fulcrum-broker fulcrum-events fulcrum-notify fulcrum-trace; do "$work/core-env/bin/$cmd" --help >/dev/null; done
+for cmd in fulcrum fulcrum-bus fulcrum-broker fulcrum-events fulcrum-notify fulcrum-trace fulcrum-triage; do "$work/core-env/bin/$cmd" --help >/dev/null; done
 FULCRUM_HOME="$work/core-home" "$work/core-env/bin/fulcrum" init --no-probe --json >/dev/null
 FULCRUM_HOME="$work/core-home" "$work/core-env/bin/fulcrum" doctor --json >/dev/null
 FULCRUM_HOME="$work/core-home" "$work/core-env/bin/fulcrum-notify" --status >/dev/null
