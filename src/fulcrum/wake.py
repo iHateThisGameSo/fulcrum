@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 
+from fulcrum.broker_events import read_route_modes_ro, route_for_runtime_address
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode
 from fulcrum.codex_queue import queue_notice
 from fulcrum.storage import write_private_text
@@ -207,9 +208,15 @@ class WakeQueue:
             for mid in overdue:
                 print(json.dumps(dict(event="broker_wake_unconfirmed", message_id=mid)), flush=True)
         dispatched = 0
+        route_modes = read_route_modes_ro(self.bus.root / "dispatch.sqlite3")
         for target in sorted(self.bus.peers()):
             if not broker_wake_target(target):
                 continue
+            try:
+                if route_modes.get(route_for_runtime_address(target)) == "active":
+                    continue
+            except ValueError:
+                pass
             try:
                 with self.bus.layout.transaction(self.bus.root):
                     if target not in self.bus.peers():

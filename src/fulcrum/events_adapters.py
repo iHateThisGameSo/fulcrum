@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 VALID_ROUTES: tuple[str, ...] = (
     "codex_local",
@@ -223,6 +224,8 @@ class GrokWebhookAdapter:
         secret: bytes | None = None,
         timeout_s: float = 5.0,
         max_batch: int = 8,
+        wire_format: Literal["events_v1", "notify_v1"] = "events_v1",
+        grok_names: Sequence[str] | None = None,
         transport: Callable[[str, bytes, dict[str, str], float], int] | None = None,
     ) -> None:
         self._host = host.strip()
@@ -232,7 +235,66 @@ class GrokWebhookAdapter:
         self._secret = secret
         self._timeout_s = max(0.2, float(timeout_s))
         self.max_batch = max(1, min(64, int(max_batch)))
+        if wire_format not in ("events_v1", "notify_v1"):
+            raise ValueError(f"Unsupported wire_format {wire_format!r}")
+        self._wire_format = wire_format
+        self._grok_names = set(grok_names) if grok_names is not None else None
         self._transport = transport
+
+    @classmethod
+    def from_notify_config(
+        cls,
+        cfg: dict[str, Any],
+        *,
+        secret_dir: Path | None = None,
+        max_batch: int = 8,
+    ) -> GrokWebhookAdapter:
+        """Build adapter matching fulcrum-notify HTTPS/Stripe-style receiver settings without exposing secrets."""
+        grok_names = list(cfg["grok_names"]) if isinstance(cfg.get("grok_names"), list) else None
+        timeout_s = float(cfg.get("webhook_timeout") or 10.0)
+        raw_url = str(cfg.get("webhook_url") or "").strip()
+        if not raw_url:
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
+        try:
+            endpoint = urlsplit(raw_url)
+            host = (endpoint.hostname or "").strip()
+            loopback = host.lower() in ("127.0.0.1", "localhost", "::1")
+            if (
+                (endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback))
+                or not host
+                or endpoint.username is not None
+                or endpoint.fragment
+                or endpoint.port == 0
+            ):
+                raise ValueError("Invalid webhook endpoint")
+            port = int(endpoint.port or (443 if endpoint.scheme == "https" else 80))
+            path = (endpoint.path or "/") + (f"?{endpoint.query}" if endpoint.query else "")
+        except (TypeError, ValueError, AttributeError):
+            return cls(host="", wire_format="notify_v1", grok_names=grok_names, timeout_s=timeout_s, max_batch=max_batch)
+
+        secret_bytes: bytes | None = None
+        secret_cfg = str(cfg.get("secret_file") or "").strip()
+        if (not secret_cfg or secret_cfg == "~/.config/fulcrum/grok-webhook.secret") and secret_dir is not None:
+            secret_path = secret_dir / "grok-webhook.secret"
+        elif secret_cfg:
+            secret_path = Path(secret_cfg).expanduser()
+        else:
+            secret_path = Path.home() / ".config" / "fulcrum" / "grok-webhook.secret"
+        try:
+            secret_bytes = secret_path.read_bytes()
+        except OSError:
+            secret_bytes = None
+        return cls(
+            host=host,
+            port=port,
+            path=path,
+            use_tls=(endpoint.scheme == "https"),
+            secret=secret_bytes,
+            timeout_s=timeout_s,
+            max_batch=max_batch,
+            wire_format="notify_v1",
+            grok_names=grok_names,
+        )
 
     def dispatch(
         self,
@@ -248,33 +310,68 @@ class GrokWebhookAdapter:
 
         t0 = time.monotonic()
         items = list(batch[: self.max_batch]) if batch else [item]
+        if self._grok_names is not None:
+            items = [ev for ev in items if ev.recipient.partition(":")[2] in self._grok_names]
+            if not items:
+                return AdapterResult(outcome="refused", reason="excluded_by_grok_names")
         try:
-            payload = json.dumps(
-                {
-                    "type": "fulcrum.wake.batch.v1",
-                    "count": len(items),
-                    "events": [
-                        {
-                            "message_id": ev.message_id,
-                            "to": ev.recipient,
-                            "sender": ev.sender,
-                            "correlation_id": ev.correlation_id,
-                            "hop": ev.hop,
-                            "created_at_epoch": ev.created_at_epoch,
-                            "expires_at_epoch": ev.expires_at_epoch,
-                        }
-                        for ev in items
-                    ],
-                },
-                separators=(",", ":"),
-                sort_keys=True,
-                allow_nan=False,
-            ).encode("utf-8")
+            if self._wire_format == "notify_v1":
+                payload = json.dumps(
+                    {
+                        "source": "fulcrum-notify",
+                        "messages": [
+                            {
+                                "to": ev.recipient,
+                                "message_id": ev.message_id,
+                                "from": ev.sender,
+                                "type": "bus.v1",
+                                "correlation_id": ev.correlation_id,
+                                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ev.created_at_epoch)),
+                                "preview": "",
+                            }
+                            for ev in items
+                        ],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+            else:
+                payload = json.dumps(
+                    {
+                        "type": "fulcrum.wake.batch.v1",
+                        "count": len(items),
+                        "events": [
+                            {
+                                "message_id": ev.message_id,
+                                "to": ev.recipient,
+                                "sender": ev.sender,
+                                "correlation_id": ev.correlation_id,
+                                "hop": ev.hop,
+                                "created_at_epoch": ev.created_at_epoch,
+                                "expires_at_epoch": ev.expires_at_epoch,
+                            }
+                            for ev in items
+                        ],
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    allow_nan=False,
+                ).encode("utf-8")
         except (TypeError, ValueError) as exc:
             return AdapterResult(outcome="refused", reason=f"invalid_payload:{type(exc).__name__}")
 
-        sig = hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
-        headers = {"Content-Type": "application/json", "X-Fulcrum-Signature": f"sha256={sig}"}
+        if self._wire_format == "notify_v1":
+            ts_int = int(time.time())
+            mac = hmac.new(self._secret, f"{ts_int}.".encode("ascii") + payload, hashlib.sha256).hexdigest()
+            headers = {
+                "Content-Type": "application/json",
+                "X-Fulcrum-Signature": f"t={ts_int},v1={mac}",
+                "User-Agent": "fulcrum-notify/1",
+            }
+        else:
+            sig = hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
+            headers = {"Content-Type": "application/json", "X-Fulcrum-Signature": f"sha256={sig}"}
         batch_ms = (time.monotonic() - t0) * 1000.0
         net_start = time.monotonic()
         deadline = net_start + self._timeout_s

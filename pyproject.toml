@@ -34,6 +34,7 @@ dev = ["pytest>=8.0", "cryptography>=40"]
 fulcrum = "fulcrum.cli:main"
 fulcrum-bus = "fulcrum.bus:cli"
 fulcrum-broker = "fulcrum.broker:main"
+fulcrum-events = "fulcrum.events_worker:main"
 fulcrum-notify = "fulcrum.notify:main"
 fulcrum-trace = "fulcrum.trace:main"
 

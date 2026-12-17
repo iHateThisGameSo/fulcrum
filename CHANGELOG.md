@@ -1,8 +1,9 @@
 # Fulcrum 0.3.0
 
-- Add SQLite WAL event-driven dispatch engine (`fulcrum.events` and `fulcrum.events_adapters`) with persist-before-signal guarantees, seven explicit lifecycle states, atomic per-route leases, FIFO conversation ordering, round-robin fairness, and zero-blind-resend `uncertain` reconciliation.
+- Add SQLite WAL event-driven dispatch engine (`fulcrum.events`, `fulcrum.events_store`, `fulcrum.events_adapters`, and `fulcrum.broker_events`) with persist-before-signal guarantees, seven explicit lifecycle states, atomic per-route leases, FIFO conversation ordering, round-robin fairness, and zero-blind-resend `uncertain` reconciliation.
+- Wire `Router`, `WakeQueue`, `fulcrum-notify`, and the out-of-process `fulcrum-events` worker (`contrib/systemd/fulcrum-events.service`) for zero-overlap per-route cutover (`legacy`, `observe`, and `active`), Stripe-style `X-Fulcrum-Signature` (`t=<unix>,v1=<hmac>`) Grok micro-batches, and signed inbox reconciliation.
 - Support `--limit` and `--after` cursor pagination in `fulcrum-bus read` while preserving `v0.2.x` signed envelope and receipt formats.
-- Add `fulcrum events dispatch-metrics` and `fulcrum events routes` read-only telemetry and route-mode inspection commands.
+- Add `fulcrum events dispatch-metrics`, `routes`, `set-mode`, and `revert` commands for read-only telemetry and per-route rollback.
 
 # Fulcrum 0.2.1
 

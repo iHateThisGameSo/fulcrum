@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -325,10 +326,107 @@ def open_inotify(directory: Path | None) -> int | None:
         return None
 
 
-def cli_events(cmd: str, layout: StorageLayout, *, db_path: str | None = None) -> int:
-    """Handle `fulcrum events` CLI subcommands strictly read-only without mutating disk."""
+def scan_legacy_inbox_dir(legacy_inbox_dir: Path | None, cursor: dict[str, tuple[int, int]]) -> int:
+    """Observe closed local legacy files by (mtime_ns, size) without executing as commands."""
+    if legacy_inbox_dir is None or not legacy_inbox_dir.is_dir():
+        return 0
+    observed = 0
+    for path in sorted(legacy_inbox_dir.iterdir()):
+        if path.is_symlink() or not path.is_file() or not path.name.endswith(".json"):
+            continue
+        if path.name.endswith(".bus.json") or path.name.endswith(".ack.json"):
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        sig = (st.st_mtime_ns, st.st_size)
+        if cursor.get(path.name) == sig:
+            continue
+        cursor[path.name] = sig
+        observed += 1
+    return observed
+
+
+def _pulse_events_wake(db_path: Path) -> None:
+    sock_path = db_path.parent / "events-wake.sock"
+    if not sock_path.is_socket():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b"w", str(sock_path))
+    except OSError:
+        pass
+
+
+def register_events_parser(subparsers: Any) -> None:
+    """Register `fulcrum events` subcommands on the CLI root parser."""
+    p_ev = subparsers.add_parser("events", help="Inspect and control v0.3.0 event-driven route dispatch.")
+    ev_sub = p_ev.add_subparsers(dest="events_cmd", required=True)
+    for name in ("dispatch-metrics", "routes"):
+        sub_p = ev_sub.add_parser(name)
+        sub_p.add_argument("--db", default=None, help="Optional dispatch SQLite DB path.")
+    p_set = ev_sub.add_parser("set-mode", help="Set dispatch mode for a single route.")
+    p_set.add_argument("route", choices=VALID_ROUTES)
+    p_set.add_argument("mode", choices=ROUTE_MODES)
+    p_set.add_argument("--db", default=None, help="Optional dispatch SQLite DB path.")
+    p_set.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_rev = ev_sub.add_parser("revert", help="Revert a route cleanly to legacy mode.")
+    p_rev.add_argument("route", choices=VALID_ROUTES)
+    p_rev.add_argument("--db", default=None, help="Optional dispatch SQLite DB path.")
+    p_rev.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+
+def cli_events(
+    cmd: str,
+    layout: StorageLayout,
+    *,
+    db_path: str | None = None,
+    route: str | None = None,
+    mode: str | None = None,
+    as_json: bool = False,
+) -> int:
+    """Handle `fulcrum events` read-only queries and explicit per-route mode changes."""
     target_db = Path(db_path) if db_path else (layout.state_dir / "bus-v1" / "dispatch.sqlite3")
-    default_modes = {route: "legacy" for route in VALID_ROUTES}
+    if cmd in ("set-mode", "revert"):
+        if route not in VALID_ROUTES:
+            return 2
+        if cmd == "set-mode" and mode not in ROUTE_MODES:
+            return 2
+        lock = threading.RLock()
+        conn = open_private_sqlite(target_db)
+        try:
+            conn.executescript(SCHEMA_SQL)
+            init_default_routes(conn, lock)
+            ts = time.time()
+            with Tx(conn, lock):
+                if cmd == "set-mode":
+                    assert mode is not None
+                    conn.execute(
+                        "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
+                        (route, mode, ts),
+                    )
+                    out: dict[str, Any] = {"route": route, "mode": mode}
+                else:
+                    conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
+                    cur = conn.execute(
+                        "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
+                        "lease_owner = '', next_retry_at = ? WHERE route = ? AND state = 'attempting'",
+                        (ts, route),
+                    )
+                    out = {"route": route, "mode": "legacy", "reconciled_inflight": cur.rowcount}
+        finally:
+            conn.close()
+        _pulse_events_wake(target_db)
+        if as_json or cmd == "revert":
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+
+    default_modes = {r: "legacy" for r in VALID_ROUTES}
     if not target_db.exists():
         if cmd == "dispatch-metrics":
             empty = {

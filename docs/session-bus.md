@@ -106,6 +106,10 @@ In the original approved conversation run `fulcrum-bus --session grok:NAME bind`
 
 After a successful bind the client verifies the original conversation with the broker and reports `status` and `first_notice`. Existing approved conversations can run `fulcrum-bus confirm-start` in their own terminal without a session argument. Confirm connection in the first response only when the status is `connected` and `first_notice` is true. The binding reconnects automatically on subsequent calls. This does not install a native Grok startup hook or authorize new bots. Use `fulcrum-bus runtime-status grok` to check binding requirements and the latest confirmation.
 
+## Event-driven route dispatch (v0.3.0)
+
+Every route defaults to `legacy` until explicitly promoted. The broker records deliveries, acknowledgments, and linked replies into `<state>/bus-v1/dispatch.sqlite3` (WAL, mode `0600`) and wakes `fulcrum-events` over an `AF_UNIX` datagram socket (`events-wake.sock`), keeping network webhook delivery isolated from `fulcrum-bus.service`'s `RestrictAddressFamilies=AF_UNIX` sandbox. Use `fulcrum events routes` to inspect per-route modes, `fulcrum events dispatch-metrics` for read-only stage latencies and backlog counts, `fulcrum events set-mode ROUTE observe|active` for staged cutover, and `fulcrum events revert ROUTE` to restore `legacy` ownership cleanly.
+
 ## Separate MuseGadget account
 
 Use the [Mewie setup](mewie.md) for `muse:mewie`. The ordinary enrollment command cannot generate its private key. The external account signs locally through a restricted socket and answers when called.

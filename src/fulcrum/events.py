@@ -26,6 +26,7 @@ from fulcrum.events_store import (
     open_private_sqlite,
     query_metrics_snapshot,
     row_to_target,
+    scan_legacy_inbox_dir,
 )
 from fulcrum.storage import StorageLayout
 
@@ -34,8 +35,16 @@ _VALID_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 __all__ = ["EventDispatcher", "ROUTE_MODES", "STATES", "route_for_address", "run_cli_events"]
 
 
-def run_cli_events(cmd: str, layout: StorageLayout, *, db_path: str | None = None) -> int:
-    return cli_events(cmd, layout, db_path=db_path)
+def run_cli_events(
+    cmd: str,
+    layout: StorageLayout,
+    *,
+    db_path: str | None = None,
+    route: str | None = None,
+    mode: str | None = None,
+    as_json: bool = False,
+) -> int:
+    return cli_events(cmd, layout, db_path=db_path, route=route, mode=mode, as_json=as_json)
 
 
 class EventDispatcher:
@@ -53,6 +62,7 @@ class EventDispatcher:
         base_backoff_s: float = 1.0,
         safety_reconcile_s: float = 15.0,
         legacy_inbox_dir: Path | None = None,
+        extra_wake_fd: int | None = None,
     ) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
@@ -60,6 +70,7 @@ class EventDispatcher:
         self._wake_r: int | None = None
         self._wake_w: int | None = None
         self._inotify_fd: int | None = None
+        self._extra_wake_fd: int | None = extra_wake_fd
         self._closed = False
         try:
             self.conn = open_private_sqlite(db_path)
@@ -238,24 +249,7 @@ class EventDispatcher:
 
     def scan_legacy_inbox(self) -> int:
         """Observe closed local legacy files by (mtime_ns, size) without executing as commands."""
-        if self.legacy_inbox_dir is None or not self.legacy_inbox_dir.is_dir():
-            return 0
-        observed = 0
-        for path in sorted(self.legacy_inbox_dir.iterdir()):
-            if path.is_symlink() or not path.is_file() or not path.name.endswith(".json"):
-                continue
-            if path.name.endswith(".bus.json") or path.name.endswith(".ack.json"):
-                continue
-            try:
-                st = path.stat()
-            except OSError:
-                continue
-            sig = (st.st_mtime_ns, st.st_size)
-            if self._legacy_cursor.get(path.name) == sig:
-                continue
-            self._legacy_cursor[path.name] = sig
-            observed += 1
-        return observed
+        return scan_legacy_inbox_dir(self.legacy_inbox_dir, self._legacy_cursor)
 
     def reconcile_startup(self, *, now: float | None = None, stale_attempt_s: float = 30.0) -> dict[str, int]:
         """Recover unsignaled persisted rows and stale attempting rows without blind resends."""
@@ -565,7 +559,7 @@ class EventDispatcher:
             ).fetchone()
         next_due = row["next_due"] if row is not None else None
         timeout = self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts))
-        watch_fds = [self._wake_r] + ([self._inotify_fd] if self._inotify_fd is not None else [])
+        watch_fds = [self._wake_r] + [fd for fd in (self._inotify_fd, self._extra_wake_fd) if fd is not None]
         rlist, _, _ = select.select(watch_fds, [], [], timeout)
         if not rlist:
             return False
