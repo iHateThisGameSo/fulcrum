@@ -109,7 +109,7 @@ def test_limits(pair):
         assert call("send", to=MEWIE, body="ok", correlation="cap")["hop"] == i + 1
     with pytest.raises(ValueError):
         call("send", to=MEWIE, body="over", correlation="cap")
-    for i in range(20):
+    for _i in range(20):
         call("send", to=MEWIE, body="ok")
     with pytest.raises(ValueError):
         call("send", to=MEWIE, body="over")

@@ -25,9 +25,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from urllib.parse import urlsplit
 
 from fulcrum.codex_queue import queue_notice
 from fulcrum.notify_plan import (
@@ -251,7 +252,7 @@ def run_cycle(
                 del state["failures"][mid]
                 changed = True
 
-        for mid, reason in finished.items():
+        for mid, _reason in finished.items():
             state["done"][mid] = now
             state["notified"].pop(mid, None)
             changed = True

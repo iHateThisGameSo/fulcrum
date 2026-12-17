@@ -4,6 +4,7 @@
 - Enforce a strict monotonic external signing deadline in Mewie, collect external signatures outside the broker and inbox locks, and revalidate peers and state before committing.
 - Harden `fulcrum-notify` against malformed envelope timestamps, mismatched `message_id` filenames, interrupted revocations, XDG/config path overrides, and first-cycle or `--retry` locking races.
 - Reject empty or malformed `ack` IDs, validate non-object `SessionStart` inputs, isolate `WakeQueue.recover()` failures per peer, align broker process detection with Node-hosted Codex, double-fork scope lock watchdogs, and harden `client.c`, `trace.py`, `sidecar_gate.py`, and core-only wheel CLI errors.
+- Bound MCP `stdio` header lines (`8 KiB`) and frame bodies (`16 MiB`), detect truncated EOF frames, preserve framed `-32700` parse errors, and configure `[tool.ruff]` (`py310`) checks.
 
 # Fulcrum 0.2.0
 

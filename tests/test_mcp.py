@@ -148,3 +148,62 @@ def test_render_mcp_client_config() -> None:
     codex_cfg = render_mcp_client_config("codex")
     assert "[mcp_servers.fulcrum]" in codex_cfg
     assert 'args = ["mcp", "serve"]' in codex_cfg
+
+
+def _parse_framed_stream(raw: bytes) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = []
+    pos = 0
+    while pos < len(raw):
+        sep = raw.index(b"\r\n\r\n", pos)
+        header = raw[pos:sep].decode("ascii")
+        assert header.startswith("Content-Length: ")
+        length = int(header.split(":", 1)[1].strip())
+        start = sep + 4
+        body = raw[start : start + length]
+        assert len(body) == length
+        messages.append(json.loads(body.decode("utf-8")))
+        pos = start + length
+    return messages
+
+
+def test_serve_stdio_preserves_framed_errors_and_rejects_invalid_content_length(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+
+    # Malformed JSON in a framed message returns a framed -32700 error, then handles next frame.
+    bad_body = b"{bad json"
+    good_body = b'{"jsonrpc":"2.0","id":7,"method":"ping"}'
+    stream_in = io.BytesIO(
+        f"Content-Length: {len(bad_body)}\r\n\r\n".encode("ascii")
+        + bad_body
+        + f"Content-Length: {len(good_body)}\r\n\r\n".encode("ascii")
+        + good_body
+    )
+    stream_out = io.BytesIO()
+    assert serve_stdio(layout, in_stream=stream_in, out_stream=stream_out) == 0
+    parsed = _parse_framed_stream(stream_out.getvalue())
+    assert len(parsed) == 2
+    assert parsed[0]["error"]["code"] == -32700  # type: ignore[index]
+    assert parsed[1] == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+    # Negative and oversized Content-Length fail closed in framed mode without reading huge buffers.
+    for bad_len in (-5, 10**9):
+        bad_in = io.BytesIO(f"Content-Length: {bad_len}\r\n\r\n".encode("ascii") + b"{}")
+        bad_out = io.BytesIO()
+        assert serve_stdio(layout, in_stream=bad_in, out_stream=bad_out) == 0
+        msgs = _parse_framed_stream(bad_out.getvalue())
+        assert msgs[0]["error"]["code"] == -32700  # type: ignore[index]
+
+    # Truncated body at EOF fails closed with a framed -32700 error.
+    trunc_in = io.BytesIO(b"Content-Length: 50\r\n\r\n{}")
+    trunc_out = io.BytesIO()
+    assert serve_stdio(layout, in_stream=trunc_in, out_stream=trunc_out) == 0
+    trunc_msgs = _parse_framed_stream(trunc_out.getvalue())
+    assert trunc_msgs[0]["error"]["code"] == -32700  # type: ignore[index]
+
+    # Oversized line fails closed cleanly with -32700.
+    long_line_in = io.BytesIO(b"{" + b"a" * 9000 + b"\n")
+    long_line_out = io.BytesIO()
+    assert serve_stdio(layout, in_stream=long_line_in, out_stream=long_line_out) == 0
+    err_lines = [json.loads(line) for line in long_line_out.getvalue().decode("utf-8").splitlines() if line]
+    assert err_lines[0]["error"]["code"] == -32700
+    assert "exceeds maximum allowed size" in err_lines[0]["error"]["message"]

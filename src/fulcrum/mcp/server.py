@@ -402,25 +402,59 @@ def handle_request(layout: StorageLayout, request: dict[str, Any]) -> dict[str, 
     }
 
 
+MAX_HEADER_LINE_BYTES = 8192
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+class _FramingParseError(ValueError):
+    def __init__(self, message: str, framing: str) -> None:
+        super().__init__(message)
+        self.framing = framing
+
+
 def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
     """Read one JSON-RPC message (auto-detecting Content-Length framing vs newline JSON)."""
-    line = stream.readline()
+    line = stream.readline(MAX_HEADER_LINE_BYTES + 1)
     if not line:
         return None, "jsonl"
+    if len(line) > MAX_HEADER_LINE_BYTES and not line.endswith(b"\n"):
+        raise _FramingParseError("Message line exceeds maximum allowed size", "jsonl")
     stripped = line.strip()
     if not stripped:
         return {}, "jsonl"
 
     if stripped.lower().startswith(b"content-length:"):
-        length = int(stripped.split(b":", 1)[1].strip())
+        raw_len = stripped.split(b":", 1)[1].strip()
         while True:
-            hdr = stream.readline()
+            hdr = stream.readline(MAX_HEADER_LINE_BYTES + 1)
             if not hdr or hdr in (b"\r\n", b"\n"):
                 break
+            if len(hdr) > MAX_HEADER_LINE_BYTES and not hdr.endswith(b"\n"):
+                raise _FramingParseError("Header line exceeds maximum allowed size", "framed")
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise _FramingParseError(f"Invalid Content-Length header: {exc}", "framed") from exc
+        if length < 0 or length > MAX_FRAME_BYTES:
+            raise _FramingParseError(
+                f"Invalid Content-Length {length} (must be 0..{MAX_FRAME_BYTES})",
+                "framed",
+            )
         body = stream.read(length)
-        return json.loads(body.decode("utf-8")), "framed"
+        if len(body) != length:
+            raise _FramingParseError(
+                f"Truncated frame body: expected {length} bytes, got {len(body)}",
+                "framed",
+            )
+        try:
+            return json.loads(body.decode("utf-8")), "framed"
+        except ValueError as exc:
+            raise _FramingParseError(str(exc), "framed") from exc
 
-    return json.loads(stripped.decode("utf-8")), "jsonl"
+    try:
+        return json.loads(stripped.decode("utf-8")), "jsonl"
+    except ValueError as exc:
+        raise _FramingParseError(str(exc), "jsonl") from exc
 
 
 def _write_message(stream: BinaryIO, response: dict[str, Any], framing: str) -> None:
@@ -447,8 +481,9 @@ def serve_stdio(
         try:
             msg, framing = _read_message(inp)
         except ValueError as exc:
+            err_framing = exc.framing if isinstance(exc, _FramingParseError) else "jsonl"
             err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
-            _write_message(out, err, "jsonl")
+            _write_message(out, err, err_framing)
             continue
 
         if msg is None:

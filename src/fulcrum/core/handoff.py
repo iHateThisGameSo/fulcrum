@@ -270,7 +270,7 @@ def resolve_handoff(layout: StorageLayout, reference: str = "") -> dict[str, Any
     """Resolve an ID or find an open handoff by title without writing state."""
     query = _normalize_reference(reference).strip(' ?!.“”"')
     query = _CONTINUE_PREFIX.sub("", query, count=1)
-    query = _HANDOFF_PREFIX.sub("", query, count=1).strip(' “ ”"')
+    query = _HANDOFF_PREFIX.sub("", query, count=1).strip(' “”"')
     number = _HANDOFF_NUMBER.fullmatch(query)
     if number:
         digits = number.group(1).lstrip("0")

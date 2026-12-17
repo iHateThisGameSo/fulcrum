@@ -251,10 +251,10 @@ def _acquire_registry(locks_dir: Path, timeout: float = REGISTRY_MIN_WAIT_S) -> 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
-        except BlockingIOError:
+        except BlockingIOError as exc:
             if time.monotonic() >= deadline:
                 os.close(fd)
-                raise TimeoutError("Timed out waiting for lock registry")
+                raise TimeoutError("Timed out waiting for lock registry") from exc
             time.sleep(0.05)
 
 
