@@ -127,11 +127,15 @@ def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
     prev_umask = os.umask(0o077)
     try:
         conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+        except Exception:
+            conn.close()
+            raise
         return conn
     finally:
         os.umask(prev_umask)
@@ -179,7 +183,10 @@ def query_metrics_snapshot(
     }
     backlog_row = conn.execute(
         "SELECT COUNT(*) AS cnt, MIN(persisted_at) AS oldest FROM dispatches "
-        "WHERE state IN ('persisted', 'queued') AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain')"
+        "WHERE state IN ('persisted', 'queued') "
+        "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable', 'uncertain') "
+        "AND expires_at_epoch > ?",
+        (ts,),
     ).fetchone()
     backlog_count = int(backlog_row["cnt"])
     oldest = backlog_row["oldest"]
@@ -348,6 +355,86 @@ def scan_legacy_inbox_dir(legacy_inbox_dir: Path | None, cursor: dict[str, tuple
     return observed
 
 
+def load_reservation_state(conn: sqlite3.Connection, ts: float) -> tuple[dict[str, int], dict[str, tuple[float, int]]]:
+    """Compute per-recipient inflight counts and per-correlation head-of-line barriers."""
+    inflight: dict[str, int] = {}
+    blocked_corrs: dict[str, tuple[float, int]] = {}
+    for r in conn.execute(
+        """
+        SELECT recipient, correlation_id, state, outcome_reason, next_retry_at, created_at_epoch, id
+        FROM dispatches
+        WHERE state = 'attempting'
+           OR (state = 'persisted' AND outcome_reason = '')
+           OR (state = 'queued' AND (
+                outcome_reason IN ('uncertain', 'uncertain_exhausted')
+                OR (outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND next_retry_at > ?)
+           ))
+        """,
+        (ts,),
+    ):
+        if r["state"] == "attempting":
+            rec = str(r["recipient"])
+            inflight[rec] = inflight.get(rec, 0) + 1
+            blocked_corrs[str(r["correlation_id"])] = (-1.0, -1)
+        else:
+            corr = str(r["correlation_id"])
+            key = (float(r["created_at_epoch"]), int(r["id"]))
+            prev = blocked_corrs.get(corr)
+            if prev is None or (prev != (-1.0, -1) and key < prev):
+                blocked_corrs[corr] = key
+    return inflight, blocked_corrs
+
+
+def fetch_active_candidate_page(
+    conn: sqlite3.Connection,
+    ts: float,
+    cursor_ts: float,
+    cursor_id: int,
+    *,
+    limit: int = 256,
+) -> list[sqlite3.Row]:
+    """Fetch one keyset-paginated batch of runnable rows for active routes."""
+    return conn.execute(
+        """
+        SELECT d.* FROM dispatches d
+        JOIN routes r ON r.route = d.route
+        WHERE r.mode = 'active'
+          AND d.state = 'queued'
+          AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
+          AND (d.next_retry_at IS NULL OR d.next_retry_at <= ?)
+          AND (d.created_at_epoch > ? OR (d.created_at_epoch = ? AND d.id > ?))
+        ORDER BY d.created_at_epoch ASC, d.id ASC
+        LIMIT ?
+        """,
+        (ts, cursor_ts, cursor_ts, cursor_id, limit),
+    ).fetchall()
+
+
+def insert_observe_decisions(
+    conn: sqlite3.Connection,
+    lock: threading.RLock,
+    rows: list[sqlite3.Row],
+    ts: float,
+    is_revoked: Any,
+) -> None:
+    """Persist shadow observe-mode decisions without triggering external wakes."""
+    if not rows:
+        return
+    with Tx(conn, lock):
+        for row in rows:
+            reason = (
+                "expired"
+                if row["expires_at_epoch"] <= ts
+                else ("revoked" if is_revoked(row["sender"]) or is_revoked(row["recipient"]) else "would_dispatch")
+            )
+            decision = "drop" if reason in ("expired", "revoked") else "dispatch"
+            conn.execute(
+                "INSERT OR IGNORE INTO observe_decisions(message_id, recipient, route, decision, reason, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (row["message_id"], row["recipient"], row["route"], decision, reason, ts),
+            )
+
+
 def _pulse_events_wake(db_path: Path) -> None:
     sock_path = db_path.parent / "events-wake.sock"
     if not sock_path.is_socket():
@@ -408,7 +495,17 @@ def cli_events(
                         "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
                         (route, mode, ts),
                     )
-                    out: dict[str, Any] = {"route": route, "mode": mode}
+                    reconciled_legacy = 0
+                    if mode == "active":
+                        # Mark pre-cutover queued/persisted rows legacy_owned so activating a route never replays them.
+                        cur = conn.execute(
+                            "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL "
+                            "WHERE route = ? AND state IN ('persisted', 'queued') "
+                            "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                            (route,),
+                        )
+                        reconciled_legacy = cur.rowcount
+                    out: dict[str, Any] = {"route": route, "mode": mode, "legacy_marked": reconciled_legacy}
                 else:
                     conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
                     cur = conn.execute(
@@ -420,14 +517,11 @@ def cli_events(
         finally:
             conn.close()
         _pulse_events_wake(target_db)
-        if as_json or cmd == "revert":
-            print(json.dumps(out, indent=2, sort_keys=True))
-        else:
-            print(json.dumps(out, indent=2, sort_keys=True))
+        print(json.dumps(out, indent=2, sort_keys=True))
         return 0
 
     default_modes = {r: "legacy" for r in VALID_ROUTES}
-    if not target_db.exists():
+    if not target_db.exists() or target_db.stat().st_size == 0:
         if cmd == "dispatch-metrics":
             empty = {
                 "total": 0,
@@ -449,7 +543,8 @@ def cli_events(
             return 0
         return 2
 
-    conn = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     try:
         modes = dict(default_modes)

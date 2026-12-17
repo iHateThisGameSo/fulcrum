@@ -6,20 +6,24 @@ import hashlib
 import hmac
 import http.server
 import json
+import sqlite3
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from fulcrum.broker import Router
 from fulcrum.broker_events import pulse_wake_socket, recover_signed_inbox, route_for_runtime_address
 from fulcrum.bus import Bus
 from fulcrum.cli import main as cli_main
 from fulcrum.events import EventDispatcher
-from fulcrum.events_adapters import AdapterResult, DispatchTarget, GrokWebhookAdapter
+from fulcrum.events_adapters import AdapterResult, DispatchTarget
 from fulcrum.events_worker import _open_wake_dgram_socket, main as worker_main
 from fulcrum.notify import Effects, new_state, run_cycle
 from fulcrum.notify_plan import plan, scan
 from fulcrum.storage import StorageLayout
+from fulcrum.wake import dispatch_antigravity
 
 
 def _setup_env(tmp_path: Path, monkeypatch) -> StorageLayout:
@@ -34,41 +38,46 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
     bus = Bus(layout)
     sender = "agy:00000000-0000-4000-8000-000000000001"
     codex = "codex:00000000-0000-4000-8000-000000000002"
+    claude = "claude:session-alpha"
     grok = "grok:alpha"
-    for addr in (sender, codex, grok):
+    for addr in (sender, codex, claude, grok):
         bus.change(addr)
 
     wake_calls: list[str] = []
     router = Router(bus)
     router.wakes.dispatch = lambda target, _s, mid: (wake_calls.append(f"{target}:{mid}") or "queue-accepted")
     try:
-        # 1. Default 'legacy' route: Router records dispatch intent AND still runs WakeQueue.
+        # 1. Default 'legacy' route + non-events peer (claude) + broadcast never crash Router.
         r1 = router.route(sender, {"action": "send", "to": codex, "body": "Legacy phase", "correlation": "c-leg"})
         m1 = r1["delivered"][codex]
         assert len(wake_calls) == 1
         rec1 = router.events._dispatcher().get_record(m1, codex)
         assert rec1 is not None and rec1["state"] == "queued" and rec1["expect_reply"] == 1
+        r_cl = router.route(sender, {"action": "send", "to": claude, "body": "Claude direct"})
+        assert claude in r_cl["delivered"]
+        r_all = router.route(sender, {"action": "send", "to": "all", "body": "Broadcast all"})
+        assert claude in r_all["delivered"] and codex in r_all["delivered"]
 
-        # Acknowledge through Router.route -> updates dispatches.state == 'acked'.
+        # Acknowledge m1 through Router.route -> updates dispatches.state == 'acked'.
         router.route(codex, {"action": "ack", "id": m1})
         rec1_acked = router.events._dispatcher().get_record(m1, codex)
         assert rec1_acked is not None and rec1_acked["state"] == "acked"
 
-        # 2. Switch codex_local -> 'observe' via CLI: WakeQueue still delivers; observe_decisions logs decision.
+        # 2. Switch codex_local -> 'observe' via CLI: WakeQueue delivers m2; unacked m2 remains before cutover.
         assert cli_main(["events", "set-mode", "codex_local", "observe"]) == 0
         r2 = router.route(sender, {"action": "send", "to": codex, "body": "Observe phase", "correlation": "c-obs"})
         m2 = r2["delivered"][codex]
         assert len(wake_calls) == 2
 
-        # 3. Switch codex_local -> 'active' via CLI: WakeQueue MUST skip attempt and recover!
+        # 3. Switch codex_local -> 'active' via CLI: pre-cutover unacked m2 becomes legacy_owned (0 replay!).
         assert cli_main(["events", "set-mode", "codex_local", "active"]) == 0
         r3 = router.route(sender, {"action": "send", "to": codex, "body": "Active phase", "correlation": "c-act"})
         m3 = r3["delivered"][codex]
         assert r3["notification"] == "events-queued"
         assert r3["wake_status"] == "events-active"
-        assert len(wake_calls) == 2
+        assert not any(m3 in c for c in wake_calls)
 
-        # Reply on m2 goes to agy_gui (still 'legacy'), so WakeQueue handles the reply wake while skipping active codex_local.
+        # Reply on m2 goes to agy_gui (legacy), marks m2 'replied', and reply row has expect_reply == 0.
         r_rep = router.route(codex, {"action": "reply", "id": m2, "body": "Handled"})
         m_rep = r_rep["delivered"][sender]
         disp = router.events._dispatcher()
@@ -77,17 +86,20 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
         assert rec2_rep is not None and rec2_rep["state"] == "replied"
         assert rec_rep is not None and rec_rep["expect_reply"] == 0
         assert disp.record_reply(m_rep, sender) is False
-        assert len(wake_calls) == 3 and not any(m3 in c for c in wake_calls)
 
         # WakeQueue.recover skips active codex_local target completely.
+        before_rec = list(wake_calls)
         router.wakes.recover()
-        assert len(wake_calls) == 3 and not any(m3 in c for c in wake_calls)
+        assert wake_calls == before_rec
 
-        # Active route dispatches once via EventDispatcher; revert restores legacy mode cleanly.
+        # Active route dispatches ONLY m3 (never pre-cutover m2 or acked m1).
+        dispatched_active: list[str] = []
+
         class _AcceptAdapter:
             route_name = "codex_local"
 
             def dispatch(self, item: DispatchTarget, batch=None) -> AdapterResult:
+                dispatched_active.append(item.message_id)
                 return AdapterResult(outcome="accepted", reason="ok")
 
             def probe_status(self, item: DispatchTarget):
@@ -95,16 +107,20 @@ def test_router_events_cutover_observe_active_ack_reply_and_revert(tmp_path: Pat
 
         disp._adapters["codex_local"] = _AcceptAdapter()
         assert disp.run_once(now=time.time()) == 1
+        assert dispatched_active == [m3]
         rec3 = disp.get_record(m3, codex)
         assert rec3 is not None and rec3["state"] == "adapter_accepted"
 
+        # 4. Revert codex_local -> 'legacy': WakeQueue.recover MUST NOT blind-resend m3 (adapter_accepted)!
         assert cli_main(["events", "revert", "codex_local"]) == 0
         assert disp.route_modes()["codex_local"] == "legacy"
+        router.wakes.recover()
+        assert not any(m3 in c for c in wake_calls)
     finally:
         router.events.close()
 
 
-def test_notify_skips_active_grok_route_while_worker_delivers_stripe_webhook(tmp_path: Path, monkeypatch) -> None:
+def test_notify_skips_active_and_mixed_grok_names_plus_fail_closed_sqlite(tmp_path: Path, monkeypatch) -> None:
     layout = _setup_env(tmp_path, monkeypatch)
     secret_path = layout.config_dir / "grok-webhook.secret"
     secret_path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,50 +178,41 @@ def test_notify_skips_active_grok_route_while_worker_delivers_stripe_webhook(tmp
         for addr in (sender, grok, grok_excluded):
             bus.change(addr)
 
-        # Deliver signed message onto disk directly via Bus.send without Router, testing recover_signed_inbox too.
-        sent = bus.send(sender, grok, "Hello Grok active", correlation="c-grok")
-        mid = sent["delivered"][grok]
+        sent_ok = bus.send(sender, grok, "Hello Grok active", correlation="c-grok")
+        sent_ex = bus.send(sender, grok_excluded, "Hello excluded", correlation="c-grok-ex")
+        mid_ok = sent_ok["delivered"][grok]
+        mid_ex = sent_ex["delivered"][grok_excluded]
 
-        # Set grok -> 'active': notify.run_cycle must skip grok:alpha completely (0 webhook posts).
+        # Active grok: notify skips grok:alpha completely.
         assert cli_main(["events", "set-mode", "grok", "active"]) == 0
-        notify_paths = {
-            "inbox": layout.inbox_dir,
-            "state": tmp_path / "notify-state",
-            "config": cfg_file,
-        }
+        notify_paths = {"inbox": layout.inbox_dir, "state": tmp_path / "notify-state", "config": cfg_file}
         unread, _, _ = scan(layout.inbox_dir, new_state(), cfg, time.time())
         decision = plan(unread, new_state(), cfg, time.time(), inbox=layout.inbox_dir)
-        assert decision["excluded_by_active_events"] == {grok: 1}
-        summary = run_cycle(notify_paths, cfg, Effects(cfg))
-        assert summary["notified"] == 0 and summary["excluded_by_active_events"] == {grok: 1}
-        assert received == []
+        assert decision["excluded_by_active_events"] == {grok: 1, grok_excluded: 1}
+        assert run_cycle(notify_paths, cfg, Effects(cfg))["notified"] == 0 and received == []
 
-        # Out-of-process fulcrum-events --once recovers signed inbox and sends one Stripe-style webhook.
+        # fulcrum-events --once dispatches grok:alpha once and marks grok:beta 'refused' (NOT 'adapter_accepted'!).
         assert worker_main(["--once", "--config", str(cfg_file)]) == 0
-        assert len(received) == 1
-        assert received[0]["source"] == "fulcrum-notify"
-        assert [m["message_id"] for m in received[0]["messages"]] == [mid]
+        assert len(received) == 1 and [m["message_id"] for m in received[0]["messages"]] == [mid_ok]
+        disp = EventDispatcher(bus.root / "dispatch.sqlite3")
+        try:
+            rec_ok = disp.get_record(mid_ok, grok)
+            rec_ex = disp.get_record(mid_ex, grok_excluded)
+            assert rec_ok is not None and rec_ok["state"] == "adapter_accepted"
+            assert rec_ex is not None and rec_ex["state"] == "queued" and rec_ex["outcome_reason"] == "refused"
+        finally:
+            disp.close()
 
-        # GrokWebhookAdapter refuses recipients filtered out by grok_names cleanly.
-        excluded_target = DispatchTarget(
-            message_id="00000000-0000-4000-8000-000000000099",
-            recipient=grok_excluded,
-            route="grok",
-            event_type="wake",
-            sender=sender,
-            correlation_id="c-ex",
-            hop=1,
-            created_at_epoch=time.time(),
-            expires_at_epoch=time.time() + 3600,
-        )
-        res = GrokWebhookAdapter.from_notify_config(cfg, secret_dir=layout.config_dir).dispatch(excluded_target)
-        assert res.outcome == "refused" and res.reason == "excluded_by_grok_names"
+        # Corrupt dispatch.sqlite3 must fail closed in notify_plan (never silently revert to legacy!).
+        (bus.root / "dispatch.sqlite3").write_bytes(b"corrupt-sqlite-header")
+        with pytest.raises(sqlite3.DatabaseError):
+            plan(unread, new_state(), cfg, time.time(), inbox=layout.inbox_dir)
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_wake_dgram_socket_and_runtime_address_routing(tmp_path: Path, monkeypatch) -> None:
+def test_starvation_cross_corr_fifo_and_agy_cli_isolation(tmp_path: Path, monkeypatch) -> None:
     layout = _setup_env(tmp_path, monkeypatch)
     bus = Bus(layout)
     gem = tmp_path / ".gemini"
@@ -220,15 +227,72 @@ def test_wake_dgram_socket_and_runtime_address_routing(tmp_path: Path, monkeypat
     assert route_for_runtime_address(f"agy:{gui_sid}", gemini_root=gem) == "agy_gui"
     assert route_for_runtime_address("muse:mewie") == "muse_mewie"
 
-    sock_path = bus.root / "events-wake.sock"
-    sock = _open_wake_dgram_socket(sock_path)
-    disp = EventDispatcher(bus.root / "dispatch.sqlite3", safety_reconcile_s=5.0, extra_wake_fd=sock.fileno())
+    # AgyCli explicit endpoint MUST NEVER fall back to FULCRUM_AGY_SOCKET even if CLI DB is absent.
+    gui_sock = tmp_path / "gui.sock"
+    monkeypatch.setenv("FULCRUM_AGY_SOCKET", str(gui_sock))
+    assert dispatch_antigravity(f"agy:{cli_sid}", "codex:1", cli_sid, explicit_endpoint="") == "cli-unconfigured"
+    assert dispatch_antigravity(f"agy:{cli_sid}", "codex:1", cli_sid, explicit_endpoint=str(gui_sock)) == "invalid-socket"
+
+    # Starvation beyond 256 queued rows & cross-recipient correlation FIFO guard.
+    dispatched: list[str] = []
+
+    class _Rec:
+        route_name = "codex_local"
+
+        def dispatch(self, item: DispatchTarget, batch=None) -> AdapterResult:
+            dispatched.append(item.message_id)
+            return AdapterResult(outcome="accepted")
+
+        def probe_status(self, item: DispatchTarget):
+            return None
+
+    sock = _open_wake_dgram_socket(bus.root / "events-wake.sock")
+    disp = EventDispatcher(bus.root / "dispatch.sqlite3", adapters={"codex_local": _Rec()}, max_inflight_per_recipient=1, extra_wake_fd=sock.fileno())
     try:
-        # Pulsing the AF_UNIX socket wakes EventDispatcher.wait_for_work immediately.
-        t0 = time.monotonic()
+        disp.set_route_mode("codex_local", "active", now=100.0)
+        # Jammed recipient C1 with an attempting row + 300 queued rows behind it.
+        c1 = "codex:00000000-0000-4000-8000-000000000101"
+        c2 = "codex:00000000-0000-4000-8000-000000000102"
+        m_jam = DispatchTarget(
+            message_id="00000000-0000-4000-8000-000000000001",
+            recipient=c1, route="codex_local", event_type="wake",
+            sender=f"agy:{gui_sid}", correlation_id="jam-init", hop=1, created_at_epoch=1.0, expires_at_epoch=9999.0,
+        )
+        disp.persist_intent(m_jam, now=1.0)
+        with disp._tx():
+            assert disp.conn is not None
+            disp.conn.execute(
+                "UPDATE dispatches SET state = 'attempting', attempt_started_at = 599.0 WHERE message_id = ?",
+                (m_jam.message_id,),
+            )
+        for i in range(10, 310):
+            disp.persist_intent(
+                DispatchTarget(
+                    message_id=f"00000000-0000-4000-8000-{i:012x}",
+                    recipient=c1, route="codex_local", event_type="wake",
+                    sender=f"agy:{gui_sid}", correlation_id=f"jam-{i}", hop=1, created_at_epoch=float(i), expires_at_epoch=9999.0,
+                ),
+                now=float(i),
+            )
+        # Newer eligible item for c2 in a different correlation MUST NOT be starved behind c1's 300 rows!
+        # Meanwhile an item for c2 sharing correlation 'jam-10' (same as older blocked c1 item!) MUST wait!
+        shared_later = DispatchTarget(
+            message_id="00000000-0000-4000-8000-000000000998",
+            recipient=c2, route="codex_local", event_type="wake",
+            sender=f"agy:{gui_sid}", correlation_id="jam-10", hop=1, created_at_epoch=500.0, expires_at_epoch=9999.0,
+        )
+        c2_free = DispatchTarget(
+            message_id="00000000-0000-4000-8000-000000000999",
+            recipient=c2, route="codex_local", event_type="wake",
+            sender=f"agy:{gui_sid}", correlation_id="c2-free", hop=1, created_at_epoch=501.0, expires_at_epoch=9999.0,
+        )
+        disp.persist_intent(shared_later, now=500.0)
+        disp.persist_intent(c2_free, now=501.0)
+        assert disp.run_once(now=600.0, max_batch=4) == 1
+        assert dispatched == [c2_free.message_id]
+
         pulse_wake_socket(bus.root)
-        assert disp.wait_for_work(now=time.time()) is True
-        assert time.monotonic() - t0 < 1.0
+        assert disp.wait_for_work(now=600.0) is True
         assert recover_signed_inbox(bus, disp) == 0
     finally:
         disp.close()

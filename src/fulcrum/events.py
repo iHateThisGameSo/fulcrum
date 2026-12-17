@@ -21,7 +21,10 @@ from fulcrum.events_store import (
     Tx,
     apply_individual_results,
     cli_events,
+    fetch_active_candidate_page,
     init_default_routes,
+    insert_observe_decisions,
+    load_reservation_state,
     open_inotify,
     open_private_sqlite,
     query_metrics_snapshot,
@@ -119,9 +122,11 @@ class EventDispatcher:
                 except OSError:
                     pass
         if self.conn is not None:
+            conn = self.conn
+            self.conn = None
             try:
-                self.conn.close()
-            except OSError:
+                conn.close()
+            except (OSError, sqlite3.Error):
                 pass
 
     def signal_wake(self) -> None:
@@ -147,6 +152,13 @@ class EventDispatcher:
                 "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
                 (route, mode, ts),
             )
+            if mode == "active":
+                self.conn.execute(
+                    "UPDATE dispatches SET outcome_reason = 'legacy_owned', next_retry_at = NULL "
+                    "WHERE route = ? AND state IN ('persisted', 'queued') "
+                    "AND outcome_reason IN ('', 'pre_send_failed', 'unavailable')",
+                    (route,),
+                )
 
     def route_modes(self) -> dict[str, str]:
         with self._lock:
@@ -309,95 +321,60 @@ class EventDispatcher:
         return resolved
 
     def _record_observe_only(self, rows: list[sqlite3.Row], ts: float) -> None:
-        if not rows:
-            return
-        with self._tx():
-            assert self.conn is not None
-            for row in rows:
-                reason = (
-                    "expired"
-                    if row["expires_at_epoch"] <= ts
-                    else ("revoked" if self._is_revoked(row["sender"]) or self._is_revoked(row["recipient"]) else "would_dispatch")
-                )
-                decision = "drop" if reason in ("expired", "revoked") else "dispatch"
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO observe_decisions(message_id, recipient, route, decision, reason, recorded_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (row["message_id"], row["recipient"], row["route"], decision, reason, ts),
-                )
+        assert self.conn is not None
+        insert_observe_decisions(self.conn, self._lock, rows, ts, self._is_revoked)
 
     def _reserve_batch(self, worker_id: str, ts: float, max_batch: int = 8) -> list[sqlite3.Row]:
         """Atomically reserve work for active routes enforcing round-robin fairness and correlation FIFO."""
         reserved: list[sqlite3.Row] = []
         with self._tx():
             assert self.conn is not None
-            candidates = self.conn.execute(
-                """
-                SELECT d.* FROM dispatches d
-                JOIN routes r ON r.route = d.route
-                WHERE r.mode = 'active'
-                  AND d.state = 'queued'
-                  AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable')
-                  AND (d.next_retry_at IS NULL OR d.next_retry_at <= ?)
-                ORDER BY d.created_at_epoch ASC, d.id ASC
-                LIMIT ?
-                """,
-                (ts, max(256, max_batch * 4)),
-            ).fetchall()
-            if not candidates:
-                return []
-
-            inflight: dict[str, int] = {}
-            blocked_corrs: dict[str, tuple[float, int]] = {}
-            for r in self.conn.execute(
-                """
-                SELECT recipient, correlation_id, state, outcome_reason, next_retry_at, created_at_epoch, id
-                FROM dispatches
-                WHERE state = 'attempting'
-                   OR (state = 'persisted' AND outcome_reason = '')
-                   OR (state = 'queued' AND (
-                        outcome_reason IN ('uncertain', 'uncertain_exhausted')
-                        OR (outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND next_retry_at > ?)
-                   ))
-                """,
-                (ts,),
-            ):
-                if r["state"] == "attempting":
-                    rec = str(r["recipient"])
-                    inflight[rec] = inflight.get(rec, 0) + 1
-                    blocked_corrs[str(r["correlation_id"])] = (-1.0, -1)
-                else:
-                    corr = str(r["correlation_id"])
-                    key = (float(r["created_at_epoch"]), int(r["id"]))
-                    prev = blocked_corrs.get(corr)
-                    if prev is None or (prev != (-1.0, -1) and key < prev):
-                        blocked_corrs[corr] = key
+            inflight, blocked_corrs = load_reservation_state(self.conn, ts)
 
             eligible_by_recipient: dict[str, list[sqlite3.Row]] = {}
-            for row in candidates:
-                if row["expires_at_epoch"] <= ts:
-                    self.conn.execute(
-                        "UPDATE dispatches SET outcome_reason = 'expired', next_retry_at = NULL WHERE id = ?",
-                        (row["id"],),
-                    )
-                    continue
-                if self._is_revoked(row["sender"]) or self._is_revoked(row["recipient"]):
-                    self.conn.execute(
-                        "UPDATE dispatches SET outcome_reason = 'revoked', next_retry_at = NULL WHERE id = ?",
-                        (row["id"],),
-                    )
-                    continue
-                if row["attempts"] >= self.max_attempts:
-                    self.conn.execute(
-                        "UPDATE dispatches SET outcome_reason = 'max_attempts', next_retry_at = NULL WHERE id = ?",
-                        (row["id"],),
-                    )
-                    continue
-                corr = str(row["correlation_id"])
-                blk = blocked_corrs.get(corr)
-                if blk is not None and (blk == (-1.0, -1) or blk <= (float(row["created_at_epoch"]), int(row["id"]))):
-                    continue
-                eligible_by_recipient.setdefault(row["recipient"], []).append(row)
+            earliest_by_corr: dict[str, tuple[float, int]] = {}
+            cursor_ts = -1.0
+            cursor_id = -1
+            scanned = 0
+            while scanned < 4096:
+                page = fetch_active_candidate_page(self.conn, ts, cursor_ts, cursor_id, limit=256)
+                if not page:
+                    break
+                scanned += len(page)
+                last = page[-1]
+                cursor_ts = float(last["created_at_epoch"])
+                cursor_id = int(last["id"])
+                for row in page:
+                    if row["expires_at_epoch"] <= ts:
+                        self.conn.execute(
+                            "UPDATE dispatches SET outcome_reason = 'expired', next_retry_at = NULL WHERE id = ?",
+                            (row["id"],),
+                        )
+                        continue
+                    if self._is_revoked(row["sender"]) or self._is_revoked(row["recipient"]):
+                        self.conn.execute(
+                            "UPDATE dispatches SET outcome_reason = 'revoked', next_retry_at = NULL WHERE id = ?",
+                            (row["id"],),
+                        )
+                        continue
+                    if row["attempts"] >= self.max_attempts:
+                        self.conn.execute(
+                            "UPDATE dispatches SET outcome_reason = 'max_attempts', next_retry_at = NULL WHERE id = ?",
+                            (row["id"],),
+                        )
+                        continue
+                    corr = str(row["correlation_id"])
+                    row_key = (float(row["created_at_epoch"]), int(row["id"]))
+                    blk = blocked_corrs.get(corr)
+                    if blk is not None and (blk == (-1.0, -1) or blk <= row_key):
+                        continue
+                    prev_el = earliest_by_corr.get(corr)
+                    if prev_el is None or row_key < prev_el:
+                        earliest_by_corr[corr] = row_key
+                    eligible_by_recipient.setdefault(row["recipient"], []).append(row)
+                ready_recs = sum(1 for rname, lst in eligible_by_recipient.items() if inflight.get(rname, 0) < self.max_inflight_per_recipient and lst)
+                if ready_recs >= max_batch:
+                    break
 
             recipients = sorted(eligible_by_recipient)
             if not recipients:
@@ -418,8 +395,14 @@ class EventDispatcher:
                         continue
                     rows_for_rec = eligible_by_recipient[rec]
                     idx = per_rec_idx[rec]
-                    while idx < len(rows_for_rec) and blocked_corrs.get(str(rows_for_rec[idx]["correlation_id"])) == (-1.0, -1):
-                        idx += 1
+                    while idx < len(rows_for_rec):
+                        cand = rows_for_rec[idx]
+                        c_corr = str(cand["correlation_id"])
+                        c_key = (float(cand["created_at_epoch"]), int(cand["id"]))
+                        if blocked_corrs.get(c_corr) == (-1.0, -1) or earliest_by_corr.get(c_corr, c_key) < c_key:
+                            idx += 1
+                            continue
+                        break
                     per_rec_idx[rec] = idx + 1
                     if idx >= len(rows_for_rec):
                         continue
@@ -471,9 +454,20 @@ class EventDispatcher:
         for route, group in by_route.items():
             adapter = self._adapters.get(route)
             if route == "grok" and adapter is not None and len(group) > 1:
-                chunk_size = max(1, int(getattr(adapter, "max_batch", len(group))))
-                for start in range(0, len(group), chunk_size):
-                    chunk = group[start : start + chunk_size]
+                eligible: list[sqlite3.Row] = []
+                excluded: list[tuple[sqlite3.Row, AdapterResult]] = []
+                is_elig_fn = getattr(adapter, "is_eligible", None)
+                for r in group:
+                    if callable(is_elig_fn) and not is_elig_fn(row_to_target(r)):
+                        excluded.append((r, AdapterResult(outcome="refused", reason="excluded_by_grok_names")))
+                    else:
+                        eligible.append(r)
+                if excluded:
+                    self._apply_individual_results(excluded, ts)
+                    dispatched += len(excluded)
+                chunk_size = max(1, int(getattr(adapter, "max_batch", len(eligible) or 1)))
+                for start in range(0, len(eligible), chunk_size):
+                    chunk = eligible[start : start + chunk_size]
                     targets = [row_to_target(r) for r in chunk]
                     result = adapter.dispatch(targets[0], batch=targets)
                     self._apply_individual_results([(row, result) for row in chunk], ts)
@@ -553,12 +547,22 @@ class EventDispatcher:
         ts = time.time() if now is None else float(now)
         with self._lock:
             assert self.conn is not None
+            runnable_now = self.conn.execute(
+                "SELECT 1 FROM dispatches d JOIN routes r ON r.route = d.route "
+                "WHERE r.mode = 'active' AND d.state = 'queued' "
+                "AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable') "
+                "AND d.next_retry_at IS NULL LIMIT 1"
+            ).fetchone()
             row = self.conn.execute(
                 "SELECT MIN(next_retry_at) AS next_due FROM dispatches "
                 "WHERE state = 'queued' AND next_retry_at IS NOT NULL"
             ).fetchone()
         next_due = row["next_due"] if row is not None else None
-        timeout = self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts))
+        timeout = (
+            0.0
+            if runnable_now is not None
+            else (self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts)))
+        )
         watch_fds = [self._wake_r] + [fd for fd in (self._inotify_fd, self._extra_wake_fd) if fd is not None]
         rlist, _, _ = select.select(watch_fds, [], [], timeout)
         if not rlist:

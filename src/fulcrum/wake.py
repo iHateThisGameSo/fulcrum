@@ -5,39 +5,53 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import threading
 import time
 
-from fulcrum.broker_events import read_route_modes_ro, route_for_runtime_address
+from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
 from fulcrum.bus import SESSION_UUID, broker_wake_target, encode
 from fulcrum.codex_queue import queue_notice
-from fulcrum.storage import write_private_text
+from fulcrum.storage import StorageLayout, write_private_text
 
 RETRY_DELAYS = (15, 60)
 ACK_WARNING_SECONDS = 120
 BRIDGE = os.environ.get("FULCRUM_AGY_SOCKET")
 
 
-def dispatch_antigravity(target, sender, message_id):
+def dispatch_antigravity(target, sender, message_id, *, explicit_endpoint=None, gemini_root=None):
     runtime, _, sid = target.partition(":")
     if runtime != "agy" or not SESSION_UUID.fullmatch(sid):
         return "invalid-session"
-    # A GUI sidecar accepts unknown CLI IDs but cannot start their turns.
-    root = Path.home() / ".gemini"
-    endpoint = BRIDGE
-    if (root / "antigravity-cli" / "conversations" / f"{sid}.db").is_file():
-        if (root / "antigravity" / "conversations" / f"{sid}.db").is_file():
-            return "ambiguous-session"
-        endpoint = os.environ.get("FULCRUM_AGY_CLI_SOCKET")
+    bridge = BRIDGE if BRIDGE is not None else os.environ.get("FULCRUM_AGY_SOCKET")
+    if explicit_endpoint is not None:
+        endpoint = explicit_endpoint.strip() if isinstance(explicit_endpoint, str) else ""
         if not endpoint:
             return "cli-unconfigured"
         try:
             if not Path(endpoint).is_absolute():
                 return "invalid-socket"
-            if BRIDGE and Path(endpoint).resolve() == Path(BRIDGE).expanduser().resolve():
+            if bridge and Path(endpoint).resolve() == Path(bridge).expanduser().resolve():
                 return "invalid-socket"
         except (RuntimeError, OSError):
             return "invalid-socket"
+    else:
+        # A GUI sidecar accepts unknown CLI IDs but cannot start their turns.
+        root = gemini_root if gemini_root is not None else (StorageLayout.resolve().home / ".gemini")
+        endpoint = bridge
+        if (root / "antigravity-cli" / "conversations" / f"{sid}.db").is_file():
+            if (root / "antigravity" / "conversations" / f"{sid}.db").is_file():
+                return "ambiguous-session"
+            endpoint = os.environ.get("FULCRUM_AGY_CLI_SOCKET")
+            if not endpoint:
+                return "cli-unconfigured"
+            try:
+                if not Path(endpoint).is_absolute():
+                    return "invalid-socket"
+                if bridge and Path(endpoint).resolve() == Path(bridge).expanduser().resolve():
+                    return "invalid-socket"
+            except (RuntimeError, OSError):
+                return "invalid-socket"
     if not endpoint:
         return "unconfigured"
     conn = http.client.HTTPConnection("localhost", timeout=12)
@@ -208,12 +222,18 @@ class WakeQueue:
             for mid in overdue:
                 print(json.dumps(dict(event="broker_wake_unconfirmed", message_id=mid)), flush=True)
         dispatched = 0
-        route_modes = read_route_modes_ro(self.bus.root / "dispatch.sqlite3")
+        dispatch_db = self.bus.root / "dispatch.sqlite3"
+        gemini_root = self.bus.layout.home / ".gemini"
+        try:
+            route_modes = read_route_modes_ro(dispatch_db)
+        except sqlite3.Error as exc:
+            print(json.dumps(dict(event="broker_wake_recovery_error", error=type(exc).__name__)), flush=True)
+            return
         for target in sorted(self.bus.peers()):
             if not broker_wake_target(target):
                 continue
             try:
-                if route_modes.get(route_for_runtime_address(target)) == "active":
+                if route_modes.get(route_for_runtime_address(target, gemini_root=gemini_root)) == "active":
                     continue
             except ValueError:
                 pass
@@ -222,13 +242,16 @@ class WakeQueue:
                     if target not in self.bus.peers():
                         continue
                     messages = self.bus.read(target)
+                handled = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in messages])
                 for msg in messages:
+                    if msg["message_id"] in handled:
+                        continue
                     if msg.get("wake_owner") == "broker":
                         _, attempted = self.attempt(target, msg["message_id"])
                         dispatched += attempted
                         if dispatched >= 8:
                             return
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 print(
                     json.dumps(dict(event="broker_wake_peer_error", to=target, error=type(exc).__name__)),
                     flush=True,
@@ -238,5 +261,5 @@ class WakeQueue:
         while not stop.wait(10):
             try:
                 self.recover()
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 print(json.dumps(dict(event="broker_wake_recovery_error", error=type(exc).__name__)), flush=True)

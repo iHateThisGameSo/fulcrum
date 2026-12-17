@@ -241,6 +241,12 @@ class GrokWebhookAdapter:
         self._grok_names = set(grok_names) if grok_names is not None else None
         self._transport = transport
 
+    def is_eligible(self, item: DispatchTarget) -> bool:
+        """Return whether item recipient matches configured grok_names allowlist."""
+        if self._grok_names is None:
+            return True
+        return item.recipient.partition(":")[2] in self._grok_names
+
     @classmethod
     def from_notify_config(
         cls,

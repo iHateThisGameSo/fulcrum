@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import socketserver
+import sqlite3
 import struct
 import sys
 import threading
@@ -130,7 +131,13 @@ class Router:
     def _dispatch_wake(self, addr, target, corr, result):
         if result["notification_policy"] == "wake":
             message_id = result["delivered"][target]
-            if self.events.route_mode(target) == "active":
+            try:
+                mode = self.events.route_mode(target)
+            except sqlite3.Error:
+                result["notification"] = "events-error"
+                result["wake_status"] = "events-error"
+                return result
+            if mode == "active":
                 result["notification"] = "events-queued"
                 result["wake_status"] = "events-active"
             elif broker_wake_target(target):
@@ -333,7 +340,6 @@ class Router:
                 notification_policy=frame["notification_policy"],
                 is_reply=(parent is not None),
                 parent_id=(parent["message_id"] if parent else None),
-                body=cmd["body"],
             )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)
@@ -476,7 +482,6 @@ class Router:
                     notification_policy=result["notification_policy"],
                     is_reply=(parent is not None),
                     parent_id=(parent["message_id"] if parent else None),
-                    body=cmd["body"],
                 )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)
@@ -500,6 +505,8 @@ class Handler(socketserver.StreamRequestHandler):
             reply = dict(result=router.route(addr, cmd))
         except (KeyError, InvalidSignature, TypeError, AttributeError, IndexError):
             reply = {"error": "Authentication or request rejected"}
+        except sqlite3.Error:
+            reply = {"error": "Dispatch state unavailable"}
         except ValueError as exc:
             reply = {"error": str(exc)[:140]}
         except OSError:

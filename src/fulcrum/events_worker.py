@@ -72,7 +72,14 @@ def build_live_adapters(
             return False
 
     def _agy_forward(item: DispatchTarget) -> AdapterResult:
-        return _map_agy_outcome(dispatch_antigravity(item.recipient, item.sender, item.message_id))
+        return _map_agy_outcome(
+            dispatch_antigravity(item.recipient, item.sender, item.message_id, gemini_root=layout.home / ".gemini")
+        )
+
+    def _agy_cli_forward(ep: str, item: DispatchTarget) -> AdapterResult:
+        return _map_agy_outcome(
+            dispatch_antigravity(item.recipient, item.sender, item.message_id, explicit_endpoint=ep)
+        )
 
     def _codex_submit(item: DispatchTarget) -> AdapterResult:
         if not codex_lock.acquire(blocking=False):
@@ -88,7 +95,7 @@ def build_live_adapters(
 
     return {
         "agy_gui": AgyGuiAdapter(socket_exists=_agy_socket_ready, forwarder=_agy_forward),
-        "agy_cli": AgyCliAdapter(cli_endpoint=cli_ep, sender=(lambda _ep, item: _agy_forward(item)) if cli_ep else None),
+        "agy_cli": AgyCliAdapter(cli_endpoint=cli_ep, sender=_agy_cli_forward if cli_ep else None),
         "codex_local": CodexDesktopAdapter(submitter=_codex_submit),
         "codex_remote": CodexRemoteAdapter(authorized_endpoint=remote_ep),
         "grok": GrokWebhookAdapter.from_notify_config(cfg, secret_dir=layout.config_dir, max_batch=8),
@@ -168,16 +175,13 @@ def main(argv: list[str] | None = None) -> int:
         old_int = signal.signal(signal.SIGINT, _on_signal)
         old_term = signal.signal(signal.SIGTERM, _on_signal)
         try:
-            recover_signed_inbox(bus, disp)
-            disp.run_once(worker_id=f"events-{os.getpid()}")
-            if args.once:
-                return 0
             while not stop.is_set():
-                disp.wait_for_work()
-                if stop.is_set():
-                    break
                 recover_signed_inbox(bus, disp)
-                disp.run_once(worker_id=f"events-{os.getpid()}")
+                while not stop.is_set() and disp.run_once(worker_id=f"events-{os.getpid()}", max_batch=64) > 0:
+                    pass
+                if args.once or stop.is_set():
+                    return 0
+                disp.wait_for_work()
             return 0
         finally:
             signal.signal(signal.SIGINT, old_int)
