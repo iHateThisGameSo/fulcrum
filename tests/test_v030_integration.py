@@ -291,6 +291,13 @@ def test_starvation_cross_corr_fifo_and_agy_cli_isolation(tmp_path: Path, monkey
         assert disp.run_once(now=600.0, max_batch=4) == 1
         assert dispatched == [c2_free.message_id]
 
+        # Blocked queued rows (next_retry_at IS NULL) must sleep for safety_reconcile_s without busy-spinning.
+        disp.safety_reconcile_s = 0.12
+        t0 = time.monotonic()
+        assert disp.wait_for_work(now=600.0) is False
+        assert time.monotonic() - t0 >= 0.08
+        disp.safety_reconcile_s = 5.0
+
         pulse_wake_socket(bus.root)
         assert disp.wait_for_work(now=600.0) is True
         assert recover_signed_inbox(bus, disp) == 0

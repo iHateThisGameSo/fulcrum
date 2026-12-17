@@ -544,9 +544,9 @@ def cli_events(
         return 2
 
     conn = sqlite3.connect(f"{target_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.row_factory = sqlite3.Row
         modes = dict(default_modes)
         for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
             modes[r["route"]] = r["mode"]

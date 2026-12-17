@@ -547,22 +547,12 @@ class EventDispatcher:
         ts = time.time() if now is None else float(now)
         with self._lock:
             assert self.conn is not None
-            runnable_now = self.conn.execute(
-                "SELECT 1 FROM dispatches d JOIN routes r ON r.route = d.route "
-                "WHERE r.mode = 'active' AND d.state = 'queued' "
-                "AND d.outcome_reason IN ('', 'pre_send_failed', 'unavailable') "
-                "AND d.next_retry_at IS NULL LIMIT 1"
-            ).fetchone()
             row = self.conn.execute(
                 "SELECT MIN(next_retry_at) AS next_due FROM dispatches "
                 "WHERE state = 'queued' AND next_retry_at IS NOT NULL"
             ).fetchone()
         next_due = row["next_due"] if row is not None else None
-        timeout = (
-            0.0
-            if runnable_now is not None
-            else (self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts)))
-        )
+        timeout = self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts))
         watch_fds = [self._wake_r] + [fd for fd in (self._inotify_fd, self._extra_wake_fd) if fd is not None]
         rlist, _, _ = select.select(watch_fds, [], [], timeout)
         if not rlist:
