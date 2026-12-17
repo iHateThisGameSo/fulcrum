@@ -263,9 +263,13 @@ def test_fifo_fairness_max_hops_revocation_observe_and_revert(tmp_path: Path) ->
                 (msg_a.message_id,),
             )
         assert disp.run_once(now=105.0) == 0  # msg_b MUST NOT overtake msg_a!
-        assert disp.run_once(now=200.0) == 1  # msg_a runs first
-        assert disp.run_once(now=201.0) == 1  # msg_b runs second
-        assert dispatched_ids == [msg_a.message_id, msg_b.message_id]
+        # Also verify an older eligible msg_0 IS NOT blocked by a newer deferred msg_b in the same correlation.
+        msg_0 = _target(19, corr="corr-fifo", created=90.0, expires=500.0)
+        disp.persist_intent(msg_0, now=90.0)
+        assert disp.run_once(now=106.0) == 1
+        assert disp.run_once(now=200.0) == 1  # msg_a runs next
+        assert disp.run_once(now=201.0) == 1  # msg_b runs last
+        assert dispatched_ids == [msg_0.message_id, msg_a.message_id, msg_b.message_id]
 
         # Observe mode handles >128 queued rows across cycles without stalling.
         disp.set_route_mode("codex_local", "observe", now=210.0)

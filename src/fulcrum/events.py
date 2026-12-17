@@ -424,7 +424,7 @@ class EventDispatcher:
                         continue
                     rows_for_rec = eligible_by_recipient[rec]
                     idx = per_rec_idx[rec]
-                    while idx < len(rows_for_rec) and str(rows_for_rec[idx]["correlation_id"]) in blocked_corrs:
+                    while idx < len(rows_for_rec) and blocked_corrs.get(str(rows_for_rec[idx]["correlation_id"])) == (-1.0, -1):
                         idx += 1
                     per_rec_idx[rec] = idx + 1
                     if idx >= len(rows_for_rec):
