@@ -102,3 +102,10 @@ def test_policy_change_prevents_pending_enrollment(network):
     with pytest.raises(ValueError, match="not approved"):
         bus.confirm_desktop_start(network, TERMINAL)
     assert not network.peers()
+
+
+@pytest.mark.parametrize("bad_event", [[], None, "ok"])
+def test_non_dict_session_start_event_records_invalid_event(network, bad_event):
+    with pytest.raises(ValueError, match="Invalid native SessionStart event"):
+        bus.start_hook(network, HOOK, bad_event, "codex")
+    assert bus.runtime_status(network, "codex")["last_start"]["reason"] == "invalid-event"

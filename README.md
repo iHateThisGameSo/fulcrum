@@ -1,15 +1,15 @@
 # Fulcrum
 
-[![Linux CI](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml)  [**Download v0.2.0**](https://github.com/persiopucci/fulcrum/releases/tag/v0.2.0) · [Supported clients](docs/clients-matrix.md) · [Release notes](CHANGELOG.md) · [Apache 2.0](LICENSE)
+[![Linux CI](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml)  [**Download v0.2.1**](https://github.com/persiopucci/fulcrum/releases/tag/v0.2.1) · [Supported clients](docs/clients-matrix.md) · [Release notes](CHANGELOG.md) · [Apache 2.0](LICENSE)
 
 **Pick up a coding task in another agent without reconstructing the conversation.** Fulcrum saves the goal, decisions, blockers and next step as local Markdown. You can resume by topic, share a handoff through MCP, or paste it into a web chat.
 
 ## Try a handoff
 
-Install the [released wheel](https://github.com/persiopucci/fulcrum/releases/tag/v0.2.0) with Python 3.10+ on Linux or macOS. The core uses the Python standard library. The example uses [pipx](https://pipx.pypa.io/stable/) to keep the command in its own environment.
+Install the [released wheel](https://github.com/persiopucci/fulcrum/releases/tag/v0.2.1) with Python 3.10+ on Linux or macOS. The core uses the Python standard library. The example uses [pipx](https://pipx.pypa.io/stable/) to keep the command in its own environment.
 
 ```bash
-pipx install https://github.com/persiopucci/fulcrum/releases/download/v0.2.0/fulcrum_agents-0.2.0-py3-none-any.whl
+pipx install https://github.com/persiopucci/fulcrum/releases/download/v0.2.1/fulcrum_agents-0.2.1-py3-none-any.whl
 fulcrum --version
 ```
 
@@ -70,4 +70,4 @@ A stored message, a queued notification and a signed acknowledgment are separate
 
 By default, handoffs live in `~/.local/state/fulcrum/handoffs/`. The bus keeps its registry and signing material under `~/.local/state/fulcrum/bus-v1/`. Keep these directories private. Review handoffs and traces before sharing them. Optional launchers and notification adapters can send data to the clients and services you configure.
 
-[Contributing and running the checks](CONTRIBUTING.md) · [Source archive](https://github.com/persiopucci/fulcrum/archive/refs/tags/v0.2.0.tar.gz)
+[Contributing and running the checks](CONTRIBUTING.md) · [Source archive](https://github.com/persiopucci/fulcrum/archive/refs/tags/v0.2.1.tar.gz)

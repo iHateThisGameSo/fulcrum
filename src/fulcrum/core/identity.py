@@ -205,11 +205,11 @@ def detect_runtime(
 
     if detected_runtime is not None:
         sid: str | None = None
-        if detected_runtime == "codex":
-            ids = {environ.get(k, "").strip() for k in ENV_VARS_BY_RUNTIME["codex"]} - {""}
+        if detected_runtime in ("codex", "agy"):
+            ids = {environ.get(k, "").strip() for k in ENV_VARS_BY_RUNTIME[detected_runtime]} - {""}
             if len(ids) > 1:
-                return RuntimeIdentity(host_id, "codex", None, False, shared_host, matched_pid,
-                                       "Conflicting native Codex session identifiers")
+                return RuntimeIdentity(host_id, detected_runtime, None, False, shared_host, matched_pid,
+                                       f"Conflicting native {detected_runtime} session identifiers")
         for var in ENV_VARS_BY_RUNTIME.get(detected_runtime, ()):
             raw = environ.get(var, "").strip()
             if raw:

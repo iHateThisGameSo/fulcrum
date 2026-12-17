@@ -62,3 +62,13 @@ def test_sensitive_and_malformed(tmp_path):
     (layout.inbox_dir / "agy" / "one" / "bad.json").write_text("{")
     (line,) = rows(layout)
     assert line.endswith("| [redacted]")
+
+
+def test_relative_paths_redacted_completely(tmp_path):
+    layout = StorageLayout.resolve(home=tmp_path)
+    b = Bus(layout)
+    b.change("agy:one")
+    b.send("agy:one", "agy:one", "Inspect cliente/interno/relatorio.txt now")
+    (line,) = rows(layout)
+    assert line.endswith("| Inspect [redacted] now")
+    assert "cliente" not in line and "relatorio" not in line

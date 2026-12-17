@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import stat
 from pathlib import Path
 
@@ -13,7 +12,6 @@ from fulcrum.core.policy import (
     diagnose,
     heal,
     init_workspace,
-    policy_lock,
     policy_status,
     policy_unlock,
     render_gui_bridge,

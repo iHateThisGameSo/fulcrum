@@ -475,3 +475,120 @@ def test_notifier_install_preserves_existing_link(tmp_path):
                             capture_output=True, text=True)
     assert result.returncode != 0 and "Already exists" in result.stderr
     assert binary.is_symlink() and original.read_text() == "original"
+
+
+def test_mixed_batch_isolates_invalid_envelopes_without_loop(tmp_path: Path) -> None:
+    paths, cfg, fx = _setup(tmp_path)
+    _init(paths, cfg, fx)
+    _env(paths["inbox"], "grok:fixture-alpha", "valid-1")
+    box = paths["inbox"] / "grok" / "fixture-alpha"
+    (box / "mismatched.json").write_text(
+        json.dumps(
+            {
+                "message_id": "different-id",
+                "created_at": "2026-01-01T00:00:00Z",
+                "created_at_epoch": NOW - 5,
+                "expires_at_epoch": None,
+                "from": {"address": "codex:aaaa"},
+                "to": "grok:fixture-alpha",
+                "type": "note",
+                "body": "mismatch",
+                "acked": False,
+            }
+        )
+    )
+    (box / "bad-exp.json").write_text(
+        json.dumps(
+            {
+                "message_id": "bad-exp",
+                "created_at": "2026-01-01T00:00:00Z",
+                "created_at_epoch": NOW - 5,
+                "expires_at_epoch": "not-a-number",
+                "from": {"address": "codex:aaaa"},
+                "to": "grok:fixture-alpha",
+                "type": "note",
+                "body": "bad-exp",
+                "acked": False,
+            }
+        )
+    )
+    (box / "nan-created.json").write_text('{"message_id":"nan-created","created_at_epoch":NaN,"to":"grok:fixture-alpha"}')
+
+    s1 = notify.run_cycle(paths, cfg, fx, now=NOW, out=lambda _m: None)
+    s2 = notify.run_cycle(paths, cfg, fx, now=NOW + 60, out=lambda _m: None)
+    assert s1["notified"] == 1 and s2["notified"] == 0
+    assert len(fx.posts) == 1
+    assert [m["message_id"] for m in fx.posts[0]["messages"]] == ["valid-1"]
+
+
+def test_enrolled_addresses_respects_revocations_xdg_and_null_peers(tmp_path: Path, monkeypatch) -> None:
+    xdg_state = tmp_path / "xdg-state"
+    xdg_config = tmp_path / "xdg-cfg"
+    monkeypatch.delenv("FULCRUM_HOME", raising=False)
+    monkeypatch.delenv("FULCRUM_STATE_DIR", raising=False)
+    monkeypatch.delenv("FULCRUM_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("FULCRUM_NOTIFY_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    dp = notify.default_paths()
+    assert dp["inbox"] == xdg_state / "fulcrum" / "inbox"
+    assert dp["state"] == xdg_state / "fulcrum-notify"
+    assert dp["config"] == xdg_config / "fulcrum" / "notify.json"
+
+    custom_cfg = tmp_path / "custom-cfg"
+    monkeypatch.setenv("FULCRUM_CONFIG_DIR", str(custom_cfg))
+    assert notify.default_paths()["config"] == custom_cfg / "notify.json"
+
+    bus_dir = tmp_path / "state" / "bus-v1"
+    bus_dir.mkdir(parents=True)
+    inbox = tmp_path / "state" / "inbox"
+    (bus_dir / "peers.json").write_text(json.dumps({"grok:active": "11", "grok:revoked": "22", "grok:polrev": "33"}))
+    (bus_dir / "session-revocations.json").write_text(json.dumps(["grok:revoked"]))
+    (bus_dir / "session-policy.json").write_text(json.dumps({"revoked": ["grok:polrev"]}))
+
+    paths = {"inbox": inbox, "state": tmp_path / "notify-state", "config": tmp_path / "c.json"}
+    cfg = {**notify.DEFAULTS, "recipients": "enrolled", "webhook_url": "https://example.invalid/notify"}
+    fx = FakeEffects(cfg)
+    _init(paths, cfg, fx)
+    _env(inbox, "grok:active", "m-ok")
+    _env(inbox, "grok:revoked", "m-rev")
+    _env(inbox, "grok:polrev", "m-pol")
+    notify.run_cycle(paths, cfg, fx, now=NOW, out=lambda _m: None)
+    assert [m["message_id"] for m in fx.posts[0]["messages"]] == ["m-ok"]
+
+    (bus_dir / "peers.json").write_text("null")
+    assert notify.enrolled_addresses(cfg, inbox=inbox) == set()
+
+
+def test_first_cycle_crash_persists_initialized_and_retry_handles_lock(tmp_path: Path) -> None:
+    paths, cfg, fx = _setup(tmp_path)
+    _env(paths["inbox"], "grok:fixture-alpha", "fresh-1", age=60)
+
+    def boom(*_args):
+        raise RuntimeError("simulated network interruption")
+
+    fx.post_webhook = boom
+    with pytest.raises(RuntimeError, match="simulated"):
+        notify.run_cycle(paths, cfg, fx, now=NOW, out=lambda _m: None)
+
+    saved = notify.load_state(paths["state"] / "state.json")
+    assert saved["initialized"] is True
+    assert saved["failures"]["fresh-1"]["status"] == "uncertain"
+
+    fx2 = FakeEffects(cfg)
+    s_next = notify.run_cycle(paths, cfg, fx2, now=NOW + 60, out=lambda _m: None)
+    assert s_next["first_run"] is False and fx2.posts == []
+
+    lock_fd = os.open(paths["state"] / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        rc = notify.main(["--state-dir", str(paths["state"]), "--retry", "fresh-1"])
+        assert rc == 1
+    finally:
+        os.close(lock_fd)
+
+    missing_state = tmp_path / "missing-notify-state"
+    with pytest.raises(SystemExit):
+        notify.main(["--state-dir", str(missing_state), "--retry", "nonexistent"])
+    assert (missing_state.stat().st_mode & 0o777) == 0o700
+    assert ((missing_state / "lock").stat().st_mode & 0o777) == 0o600

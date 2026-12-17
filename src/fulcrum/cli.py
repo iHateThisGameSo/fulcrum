@@ -582,7 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     passthrough: list[str] = []
-    if "--" in raw_argv:
+    if len(raw_argv) >= 2 and raw_argv[0] == "lock" and raw_argv[1] == "exec" and "--" in raw_argv:
         idx = raw_argv.index("--")
         passthrough = raw_argv[idx + 1 :]
         raw_argv = raw_argv[:idx]

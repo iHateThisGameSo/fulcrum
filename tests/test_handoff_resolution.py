@@ -105,3 +105,28 @@ def test_mcp_resolves_references_and_returns_candidates(tmp_path: Path) -> None:
     assert len(ambiguous["candidates"]) == 2
     assert "packet" not in ambiguous
     assert call("handoff_resume", id="continua H 99")["status"] == "not_found"
+
+
+def test_cli_double_dash_mcp_none_and_clipboard_id(tmp_path: Path, monkeypatch) -> None:
+    layout = StorageLayout.resolve(home=tmp_path)
+    create_handoff(layout, "Sole open task")
+
+    monkeypatch.setenv("FULCRUM_HOME", str(tmp_path))
+    monkeypatch.delenv("FULCRUM_STATE_DIR", raising=False)
+    monkeypatch.delenv("FULCRUM_CONFIG_DIR", raising=False)
+    assert main(["handoff", "resolve", "--", "-12"]) == 1
+
+    resumed_none = handle_request(
+        layout,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "handoff_resume", "arguments": {"id": None}}},
+    )
+    assert json.loads(resumed_none["result"]["content"][0]["text"])["id"] == "H-001"
+
+    resolved_none = handle_request(
+        layout,
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "handoff_resolve", "arguments": {"reference": None}}},
+    )
+    assert json.loads(resolved_none["result"]["content"][0]["text"]) == {"status": "resolved", "id": "H-001"}
+
+    clip = resume_handoff(layout, "Sole open task", target="clipboard", dry_run=True)
+    assert clip["ok"] is True and clip["id"] == "H-001"

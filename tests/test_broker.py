@@ -556,6 +556,7 @@ def test_reply_recovered_after_envelope_write_before_routing_state(bus, monkeypa
     assert restarted.route(B, cmd)["duplicate"]
     restarted.wakes.recover()
     restarted.wakes.recover()
+    assert json.loads(restarted.state.read_text())[request["correlation"]]["hop"] == 2
     assert len(calls) == len(bus.read(CODEX_SESSION)) == 1
 
 
@@ -753,3 +754,146 @@ def test_replaced_identity_cannot_inherit_verified_start(bus):
     with pytest.raises(ValueError, match="revoked"):
         claim_start_notice(bus, A, previous)
     assert claim_start_notice(bus, A, bus.peers()[A])
+
+
+def test_heal_preserves_expired_signed_envelopes_receipts_and_reply_uniqueness(tmp_path, monkeypatch):
+    import time
+    from fulcrum.core.inbox import send_message as send_legacy
+    from fulcrum.core.policy import heal
+
+    current_now = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: current_now)
+
+    layout = StorageLayout.resolve(home=tmp_path)
+    bus = Bus(layout)
+    for addr in (CODEX_SESSION, B):
+        bus.change(addr)
+    router = Router(bus)
+    router.wakes.dispatch = lambda *_: "forwarded"
+
+    m1 = router.route(CODEX_SESSION, dict(action="send", to=B, body="request", ttl=600))
+    m1_id = m1["delivered"][B]
+    router.route(B, dict(action="ack", id=m1_id))
+    r1 = router.route(B, dict(action="reply", id=m1_id, body="first-answer", ttl=10))
+    r1_id = r1["delivered"][CODEX_SESSION]
+
+    sender_id = RuntimeIdentity("host", "codex", "00000000-0000-0000-0000-000000000002", False, True)
+    leg_short, _ = send_legacy(layout, sender=sender_id, to=B, body="legacy-short", ttl_seconds=10)
+    leg_long, _ = send_legacy(layout, sender=sender_id, to=B, body="legacy-long", ttl_seconds=600)
+
+    current_now += 30.0
+
+    def snapshot():
+        return {
+            p: (p.stat().st_mtime_ns, p.read_bytes())
+            for p in sorted(tmp_path.rglob("*"))
+            if p.is_file()
+        }
+
+    before_dry = snapshot()
+    dry = heal(layout, dry_run=True, run_probe=False)
+    assert snapshot() == before_dry
+    assert {
+        "code": "EXPIRED_INBOX",
+        "action": "would-prune-expired-messages",
+        "count": 1,
+        "path": str(layout.inbox_dir),
+    } in dry["repairs"]
+
+    real = heal(layout, dry_run=False, run_probe=False)
+    assert {
+        "code": "EXPIRED_INBOX",
+        "action": "pruned-expired-messages",
+        "count": 1,
+        "path": str(layout.inbox_dir),
+    } in real["repairs"]
+
+    b_rt, b_sid = B.split(":", 1)
+    c_rt, c_sid = CODEX_SESSION.split(":", 1)
+    assert not (layout.inbox_dir / b_rt / b_sid / f"{leg_short['message_id']}.json").exists()
+    assert (layout.inbox_dir / b_rt / b_sid / f"{leg_long['message_id']}.json").exists()
+    assert (layout.inbox_dir / c_rt / c_sid / f"{r1_id}.json").exists()
+
+    assert bus.read(CODEX_SESSION) == []
+    assert bus.read(CODEX_SESSION, history=True) == []
+    assert router.route(B, dict(action="reply", id=m1_id, body="first-answer"))["duplicate"] is True
+    with pytest.raises(ValueError, match="different reply"):
+        router.route(B, dict(action="reply", id=m1_id, body="second-answer"))
+
+    current_now += 1000.0
+    real2 = heal(layout, dry_run=False, run_probe=False)
+    assert {
+        "code": "EXPIRED_INBOX",
+        "action": "pruned-expired-messages",
+        "count": 1,
+        "path": str(layout.inbox_dir),
+    } in real2["repairs"]
+    assert not (layout.inbox_dir / b_rt / b_sid / f"{leg_long['message_id']}.json").exists()
+    assert (layout.inbox_dir / b_rt / b_sid / f"{m1_id}.json").exists()
+    assert (layout.inbox_dir / c_rt / c_sid / f"{r1_id}.json").exists()
+    assert bus.read(B, history=True) == []
+    receipt = bus.acknowledgment(CODEX_SESSION, B, m1_id)
+    assert receipt is not None and receipt["receipt"]["message_id"] == m1_id
+
+
+def test_wake_recover_isolates_missing_peer_key(bus):
+    p1 = "agy:00000000-0000-0000-0000-000000000001"
+    p2 = "codex:00000000-0000-0000-0000-000000000002"
+    for addr in (p1, p2):
+        bus.change(addr)
+    router = Router(bus)
+    calls = []
+    router.wakes.dispatch = lambda *args: calls.append(args) or "forwarded"
+    sent = bus.send(A, p2, "wake-me", broker_wake=True)
+    mid = sent["delivered"][p2]
+
+    (bus.root / bus.peers()[p1]).unlink()
+    router.wakes.recover()
+    assert calls == [(p2, A, mid)]
+
+
+def test_ack_rejects_empty_and_none_ids(bus):
+    router = Router(bus)
+    router.route(A, dict(action="send", to=B, body="hello"))
+    for bad in ("", None):
+        with pytest.raises(ValueError, match="No valid message matches"):
+            router.route(B, dict(action="ack", id=bad))
+    with pytest.raises(ValueError, match="No valid message matches"):
+        bus.read(B, ack="")
+
+
+def test_broker_frame_limit_and_node_codex_runtime_detection(bus, monkeypatch):
+    import io
+    import socket
+    from fulcrum import broker
+
+    fake_sock = type(
+        "FakeSock",
+        (),
+        {
+            "__enter__": lambda s: s,
+            "__exit__": lambda *a: None,
+            "settimeout": lambda s, t: None,
+            "connect": lambda s, a: None,
+            "sendall": lambda s, d: None,
+            "makefile": lambda s, m: io.BytesIO(b'{"challenge":"c"}\n' + b"a" * 8388609 + b"\n"),
+        },
+    )()
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: fake_sock)
+    with pytest.raises(ValueError, match="8 MiB"):
+        broker._request_once(bus, A, {"action": "peers"})
+
+    monkeypatch.setattr(
+        broker,
+        "_proc_info_linux",
+        lambda pid: (1, "node", "/usr/bin/node /opt/node_modules/@openai/codex/bin/codex.js"),
+    )
+    assert broker.runtime_of(4242) == "codex"
+
+    monkeypatch.setattr(
+        broker,
+        "_proc_info_linux",
+        lambda pid: (1, "language_server", "/usr/bin/rust-language-server"),
+    )
+    with pytest.raises(ValueError, match="No supported runtime"):
+        broker.runtime_of(4243)

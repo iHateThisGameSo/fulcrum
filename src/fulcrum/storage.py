@@ -9,10 +9,10 @@ from __future__ import annotations
 import fcntl
 import os
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -30,6 +30,8 @@ def write_private_text(path: Path, content: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -59,7 +61,7 @@ class StorageLayout:
         home: Path | None = None,
         config_dir: Path | None = None,
         state_dir: Path | None = None,
-    ) -> "StorageLayout":
+    ) -> StorageLayout:
         """Resolve paths from explicit args, environment variables, or XDG defaults."""
         resolved_home = Path(
             home or os.environ.get("FULCRUM_HOME") or Path.home()

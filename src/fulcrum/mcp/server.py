@@ -279,12 +279,12 @@ def call_tool(layout: StorageLayout, name: str, arguments: dict[str, Any]) -> di
         )
 
     if name == "handoff_resolve":
-        return resolve_handoff(layout, str(args.get("reference", "")))
+        return resolve_handoff(layout, str(args.get("reference") or ""))
 
     if name == "handoff_resume":
         result = resume_handoff(
             layout,
-            str(args.get("id", "")),
+            str(args.get("id") or ""),
             include_learnings=bool(args.get("include_learnings", True)),
         )
         if result["ok"]:
@@ -402,25 +402,107 @@ def handle_request(layout: StorageLayout, request: dict[str, Any]) -> dict[str, 
     }
 
 
+MAX_HEADER_LINE_BYTES = 8192
+MAX_HEADER_LINES = 64
+MAX_TOTAL_HEADER_BYTES = 32768
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+class _FramingParseError(ValueError):
+    def __init__(self, message: str, framing: str, *, fatal: bool = False) -> None:
+        super().__init__(message)
+        self.framing = framing
+        self.fatal = fatal
+
+
+def _drain_line(stream: BinaryIO, max_bytes: int = MAX_FRAME_BYTES) -> bool:
+    """Discard remaining bytes of an oversized line up to newline or EOF."""
+    drained = 0
+    while drained < max_bytes:
+        chunk = stream.readline(min(65536, max_bytes - drained))
+        if not chunk or chunk.endswith(b"\n"):
+            return True
+        drained += len(chunk)
+    return False
+
+
 def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
     """Read one JSON-RPC message (auto-detecting Content-Length framing vs newline JSON)."""
-    line = stream.readline()
+    line = stream.readline(MAX_HEADER_LINE_BYTES + 1)
     if not line:
         return None, "jsonl"
+    is_content_length = line.lstrip().lower().startswith(b"content-length:")
+    if len(line) > MAX_HEADER_LINE_BYTES:
+        if is_content_length:
+            raise _FramingParseError(
+                "Header line exceeds maximum allowed size",
+                "framed",
+                fatal=True,
+            )
+        drained = True if line.endswith(b"\n") else _drain_line(stream)
+        raise _FramingParseError(
+            "Message line exceeds maximum allowed size",
+            "jsonl",
+            fatal=not drained,
+        )
     stripped = line.strip()
     if not stripped:
         return {}, "jsonl"
 
-    if stripped.lower().startswith(b"content-length:"):
-        length = int(stripped.split(b":", 1)[1].strip())
+    if is_content_length:
+        raw_len = stripped.split(b":", 1)[1].strip()
+        header_lines = 1
+        total_header_bytes = len(line)
         while True:
-            hdr = stream.readline()
-            if not hdr or hdr in (b"\r\n", b"\n"):
+            hdr = stream.readline(MAX_HEADER_LINE_BYTES + 1)
+            if not hdr:
+                raise _FramingParseError("Truncated frame headers at EOF", "framed", fatal=True)
+            if hdr in (b"\r\n", b"\n"):
                 break
+            if len(hdr) > MAX_HEADER_LINE_BYTES:
+                raise _FramingParseError(
+                    "Header line exceeds maximum allowed size",
+                    "framed",
+                    fatal=True,
+                )
+            header_lines += 1
+            total_header_bytes += len(hdr)
+            if header_lines > MAX_HEADER_LINES or total_header_bytes > MAX_TOTAL_HEADER_BYTES:
+                raise _FramingParseError(
+                    "Frame headers exceed maximum count or size",
+                    "framed",
+                    fatal=True,
+                )
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise _FramingParseError(
+                f"Invalid Content-Length header: {exc}",
+                "framed",
+                fatal=True,
+            ) from exc
+        if length < 0 or length > MAX_FRAME_BYTES:
+            raise _FramingParseError(
+                f"Invalid Content-Length {length} (must be 0..{MAX_FRAME_BYTES})",
+                "framed",
+                fatal=True,
+            )
         body = stream.read(length)
-        return json.loads(body.decode("utf-8")), "framed"
+        if len(body) != length:
+            raise _FramingParseError(
+                f"Truncated frame body: expected {length} bytes, got {len(body)}",
+                "framed",
+                fatal=True,
+            )
+        try:
+            return json.loads(body.decode("utf-8")), "framed"
+        except ValueError as exc:
+            raise _FramingParseError(str(exc), "framed") from exc
 
-    return json.loads(stripped.decode("utf-8")), "jsonl"
+    try:
+        return json.loads(stripped.decode("utf-8")), "jsonl"
+    except ValueError as exc:
+        raise _FramingParseError(str(exc), "jsonl") from exc
 
 
 def _write_message(stream: BinaryIO, response: dict[str, Any], framing: str) -> None:
@@ -447,8 +529,12 @@ def serve_stdio(
         try:
             msg, framing = _read_message(inp)
         except ValueError as exc:
+            err_framing = exc.framing if isinstance(exc, _FramingParseError) else "jsonl"
+            fatal = exc.fatal if isinstance(exc, _FramingParseError) else False
             err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
-            _write_message(out, err, "jsonl")
+            _write_message(out, err, err_framing)
+            if fatal:
+                break
             continue
 
         if msg is None:

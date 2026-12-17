@@ -210,16 +210,22 @@ class WakeQueue:
         for target in sorted(self.bus.peers()):
             if not broker_wake_target(target):
                 continue
-            with self.bus.layout.transaction(self.bus.root):
-                if target not in self.bus.peers():
-                    continue
-                messages = self.bus.read(target)
-            for msg in messages:
-                if msg.get("wake_owner") == "broker":
-                    _, attempted = self.attempt(target, msg["message_id"])
-                    dispatched += attempted
-                    if dispatched >= 8:
-                        return
+            try:
+                with self.bus.layout.transaction(self.bus.root):
+                    if target not in self.bus.peers():
+                        continue
+                    messages = self.bus.read(target)
+                for msg in messages:
+                    if msg.get("wake_owner") == "broker":
+                        _, attempted = self.attempt(target, msg["message_id"])
+                        dispatched += attempted
+                        if dispatched >= 8:
+                            return
+            except (OSError, ValueError, KeyError) as exc:
+                print(
+                    json.dumps(dict(event="broker_wake_peer_error", to=target, error=type(exc).__name__)),
+                    flush=True,
+                )
 
     def run(self, stop):
         while not stop.wait(10):
