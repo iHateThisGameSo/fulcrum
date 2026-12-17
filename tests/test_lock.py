@@ -180,3 +180,17 @@ def test_prune_stale_locks_self_heals_orphans(tmp_path: Path) -> None:
     removed = prune_stale_locks(layout)
     assert removed == ["orphan123.lock"]
     assert not orphan.exists()
+
+
+def test_acquire_and_release_leave_no_zombie_child(tmp_path: Path) -> None:
+    import pytest
+
+    layout = _layout(tmp_path)
+    target = tmp_path / "zcheck"
+    target.mkdir()
+    res = acquire_lock(layout, target, reason="zombie check", owner_pid=os.getpid())
+    assert res.ok is True
+    rel = release_lock(layout, target, owner_pid=os.getpid())
+    assert rel.ok is True
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)

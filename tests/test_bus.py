@@ -314,3 +314,18 @@ def test_rollout_proof_requires_single_matching_open_file(tmp_path):
     assert not bus.single_open_rollout(descriptors, root, "unrelated")
     (descriptors / "4").symlink_to(root / "rollout-time-other.jsonl")
     assert not bus.single_open_rollout(descriptors, root, sid)
+
+
+def test_revoke_unlinks_private_key_and_prevalidates_before_confirm(network, monkeypatch):
+    peer = "codex:00000000-0000-0000-0000-000000000099"
+    network.change(peer)
+    key_path = network.root / network.peers()[peer]
+    assert key_path.exists()
+    network.change_manually(peer, True)
+    assert not key_path.exists()
+
+    monkeypatch.setattr(bus, "confirm", lambda _p: pytest.fail("confirm should not be called"))
+    for argv in (["bus", "enroll", "muse:mewie"], ["bus", "revoke", "codex:00000000-0000-0000-0000-000000000098"]):
+        monkeypatch.setattr(bus.sys, "argv", argv)
+        with pytest.raises(ValueError):
+            bus.main()

@@ -1,3 +1,10 @@
+# Fulcrum 0.2.1
+
+- Preserve signed `bus.v1` envelopes and historical acknowledgments during `fulcrum heal` while reporting planned unsigned inbox pruning in `--dry-run`.
+- Enforce a strict monotonic external signing deadline in Mewie, collect external signatures outside the broker and inbox locks, and revalidate peers and state before committing.
+- Harden `fulcrum-notify` against malformed envelope timestamps, mismatched `message_id` filenames, interrupted revocations, XDG/config path overrides, and first-cycle or `--retry` locking races.
+- Reject empty or malformed `ack` IDs, validate non-object `SessionStart` inputs, isolate `WakeQueue.recover()` failures per peer, align broker process detection with Node-hosted Codex, double-fork scope lock watchdogs, and harden `client.c`, `trace.py`, `sidecar_gate.py`, and core-only wheel CLI errors.
+
 # Fulcrum 0.2.0
 
 - Resolve handoffs by ID or topic across the CLI and MCP. Ambiguous requests return choices.

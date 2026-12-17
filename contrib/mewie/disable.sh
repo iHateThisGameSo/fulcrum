@@ -23,5 +23,7 @@ mv -n "$drop" "$drop.disabled"
 test ! -e "$drop"
 systemctl --user daemon-reload
 systemctl --user restart fulcrum-bus
+rm -f /run/fulcrum/mewie.sock
+test ! -e /run/fulcrum/mewie.sock
 systemctl --user is-active fulcrum-bus
 systemctl is-active musegadget

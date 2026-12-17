@@ -676,17 +676,16 @@ def heal(
             probe_all_runtimes(layout, write_cache=True)
         repairs.append({"code": "PROBE_REFRESH", "action": "refreshed-runtime-probe", "path": str(layout.probe_cache_file)})
 
-    if not dry_run:
-        expired_removed = prune_expired_messages(layout)
-        if expired_removed:
-            repairs.append(
-                {
-                    "code": "EXPIRED_INBOX",
-                    "action": "pruned-expired-messages",
-                    "count": expired_removed,
-                    "path": str(layout.inbox_dir),
-                }
-            )
+    expired_removed = prune_expired_messages(layout, dry_run=dry_run)
+    if expired_removed:
+        repairs.append(
+            {
+                "code": "EXPIRED_INBOX",
+                "action": "would-prune-expired-messages" if dry_run else "pruned-expired-messages",
+                "count": expired_removed,
+                "path": str(layout.inbox_dir),
+            }
+        )
 
     receipt = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

@@ -195,3 +195,12 @@ def test_transactions_work_inside_public_scope_lock(tmp_path: Path) -> None:
             env=env, check=True, capture_output=True, text=True, timeout=10,
         )
         assert result.stdout
+
+
+def test_get_handoff_rejects_glob_metacharacters_and_traversal(tmp_path: Path) -> None:
+    layout = _layout(tmp_path)
+    create_handoff(layout, "Target task")
+    assert get_handoff(layout, "*") is None
+    assert get_handoff(layout, "../H-001") is None
+    assert get_handoff(layout, "H-00?") is None
+    assert get_handoff(layout, "H-001")["id"] == "H-001"

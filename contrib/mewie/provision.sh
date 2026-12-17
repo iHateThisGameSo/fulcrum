@@ -37,7 +37,7 @@ if getent group fulcrum-mewie >/dev/null; then echo "Group already exists"; exit
 /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K; assert hasattr(K, "private_bytes_raw")'
 build=$(mktemp -d)
 trap 'rm -f "$build/client" "$build/rule"; rmdir "$build"' EXIT
-/usr/bin/cc -Wall -Wextra -Werror -O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -Wl,-z,relro,-z,now -o "$build/client" contrib/mewie/client.c
+/usr/bin/cc -Wall -Wextra -Werror -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -Wl,-z,relro,-z,now -o "$build/client" contrib/mewie/client.c
 echo "d /run/fulcrum 2710 $(id -u) fulcrum-mewie -" > "$build/rule"
 sha256sum "$build/client" contrib/mewie/{client.c,client.py,fulcrum.bus.json}
 sudo -v

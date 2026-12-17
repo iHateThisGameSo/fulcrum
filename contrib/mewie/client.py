@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ADDRESS = "muse:mewie"
 ROOT = Path("/home/musegadget/.local/state/fulcrum")
+MAX_RESPONSE = 8388608
 
 
 def encode(value):
@@ -53,27 +54,38 @@ def check_frame(frame, cmd, public):
             if cmd["action"] == "reply" and frame.get("in_reply_to") == cmd["id"]:
                 return
             if (cmd["action"] == "send" and frame["to"] == cmd["to"]
-                    and frame["correlation_id"] == cmd.get("correlation", frame["correlation_id"])
                     and "in_reply_to" not in frame):
+                if "correlation" in cmd and cmd["correlation"] is not None:
+                    if not cmd["correlation"] or frame["correlation_id"] != cmd["correlation"]:
+                        raise ValueError("Unexpected signature request")
                 return
     raise ValueError("Unexpected signature request")
+
+
+def _read_line(source, limit):
+    line = source.readline(limit + 1)
+    if len(line) > limit:
+        raise ValueError("Response too large")
+    if not line.endswith(b"\n"):
+        raise ValueError("Bad packet")
+    return json.loads(line)
 
 
 def exchange(sock, key, command):
     sock.settimeout(45)
     with sock.makefile("rb") as source:
-        nonce = json.loads(source.readline(1024))["challenge"]
+        nonce = _read_line(source, 1024)["challenge"]
         data = dict(address=ADDRESS, challenge=nonce, command=command)
         packet = encode([data, key.sign(encode(data)).hex()]) + b"\n"
         if len(packet) > 65536:
             raise ValueError("Request too large")
         sock.sendall(packet)
-        result = json.loads(source.readline(8388608))
+        result = _read_line(source, MAX_RESPONSE)
         if "sign" in result:
             frame = result["sign"]
             check_frame(frame, command, key.public_key().public_bytes_raw().hex())
             sock.sendall(encode(dict(proof=key.sign(encode(frame)).hex())) + b"\n")
-            result = json.loads(source.readline(8388608))
+            result = _read_line(source, MAX_RESPONSE)
         if "error" in result:
             raise ValueError("Broker rejected request")
         return result["result"]
@@ -100,7 +112,10 @@ def main():
     reply.add_argument("id")
     reply.add_argument("body")
     if sys.argv[1:] == ["json"]:
-        cmd = json.loads(sys.stdin.buffer.readline(65537))
+        raw = sys.stdin.buffer.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Request too large")
+        cmd = json.loads(raw)
         if not isinstance(cmd, dict) or cmd.get("action") not in (
             "bind", "peers", "read", "ack", "send", "reply", "ack-receipt"
         ):

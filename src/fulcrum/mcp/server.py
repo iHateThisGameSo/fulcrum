@@ -279,12 +279,12 @@ def call_tool(layout: StorageLayout, name: str, arguments: dict[str, Any]) -> di
         )
 
     if name == "handoff_resolve":
-        return resolve_handoff(layout, str(args.get("reference", "")))
+        return resolve_handoff(layout, str(args.get("reference") or ""))
 
     if name == "handoff_resume":
         result = resume_handoff(
             layout,
-            str(args.get("id", "")),
+            str(args.get("id") or ""),
             include_learnings=bool(args.get("include_learnings", True)),
         )
         if result["ok"]:

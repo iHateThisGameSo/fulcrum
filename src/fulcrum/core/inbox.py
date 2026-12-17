@@ -8,6 +8,7 @@ Payloads are strictly treated as untrusted data, never executed as commands.
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from pathlib import Path
@@ -36,10 +37,16 @@ def _write_envelope(path: Path, data: dict[str, Any]) -> None:
 
 def _is_expired(env: dict[str, Any], now: float | None = None) -> bool:
     exp = env.get("expires_at_epoch")
-    if exp is None:
+    if exp is None or isinstance(exp, bool):
+        return False
+    try:
+        val = float(exp)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(val):
         return False
     check = _now_ts() if now is None else now
-    return float(exp) <= check
+    return val <= check
 
 
 def send_message(
@@ -174,22 +181,43 @@ def reply_message(
     )
 
 
-def prune_expired_messages(layout: StorageLayout) -> int:
-    """Self-healing cleanup: remove expired inbox envelopes across all sessions."""
+def _iter_expired_legacy_paths(inbox_dir: Path, check_now: float) -> list[Path]:
+    expired: list[Path] = []
+    for path in sorted(inbox_dir.rglob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            env = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(env, dict):
+            continue
+        # Preserve signed bus envelopes so historical ack receipts and reply uniqueness remain verifiable.
+        if str(env.get("type") or "").startswith("bus."):
+            continue
+        if _is_expired(env, check_now):
+            expired.append(path)
+    return expired
+
+
+def prune_expired_messages(
+    layout: StorageLayout,
+    *,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> int:
+    """Self-healing cleanup: remove expired legacy inbox envelopes across all sessions."""
     if not layout.inbox_dir.exists():
         return 0
+    check_now = _now_ts() if now is None else now
+    if dry_run:
+        return len(_iter_expired_legacy_paths(layout.inbox_dir, check_now))
     with layout.transaction(layout.inbox_dir):
-        now = _now_ts()
         removed = 0
-        for path in layout.inbox_dir.rglob("*.json"):
+        for path in _iter_expired_legacy_paths(layout.inbox_dir, check_now):
             try:
-                env = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if _is_expired(env, now):
-                try:
-                    path.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
         return removed

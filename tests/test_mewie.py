@@ -288,3 +288,211 @@ def test_no_ping_without_active_listener(tmp_path, monkeypatch):
         with pytest.raises(SystemExit):
             accept.main(state, "ping")
     assert calls == [("probe",)] and not state.exists()
+
+
+def test_slow_mewie_client_does_not_block_other_peers(pair, monkeypatch):
+    import json
+    import time
+
+    router, _ = pair
+    router.bus.change("codex:other")
+    monkeypatch.setattr(mewie, "EXTERNAL_TIMEOUT", 0.2)
+    key = client.local_key(Path(router.bus.layout.home).parent / "external")
+    a, b = socket.socketpair()
+    with a, b:
+        handler = threading.Thread(
+            target=lambda: mewie.ExternalHandler(a, None, SimpleNamespace(router=router))
+        )
+        handler.start()
+        try:
+            with b.makefile("rb") as reader:
+                nonce = json.loads(reader.readline(1024))["challenge"]
+                data = dict(address=MEWIE, challenge=nonce, command=dict(action="send", to="grok:fixture", body="slow"))
+                b.sendall(client.encode([data, key.sign(client.encode(data)).hex()]) + b"\n")
+                sign_req = json.loads(reader.readline(65536))
+                assert "sign" in sign_req
+                b.sendall(b'{"proof":"')
+                time.sleep(0.05)
+                t0 = time.monotonic()
+                peers = router.route("codex:other", dict(action="peers"))
+                assert time.monotonic() - t0 < 0.1
+                assert peers == ["codex:other", "grok:fixture", MEWIE]
+                time.sleep(0.25)
+                t_abort = time.monotonic()
+                reply = json.loads(reader.readline(65536))
+                assert time.monotonic() - t_abort < 0.5
+                assert reply == {"error": "Mewie request rejected"}
+        finally:
+            b.close()
+            handler.join(2)
+            assert not handler.is_alive()
+
+
+def test_concurrent_revocation_during_external_signing_blocks_commit(tmp_path):
+    bus = Bus(StorageLayout.resolve(home=tmp_path / "broker"))
+    bus.change("grok:fixture")
+    key = client.local_key(tmp_path / "external", True)
+    public = key.public_key().public_bytes_raw().hex()
+    bus.enroll_mewie(public)
+    router = Router(bus)
+
+    def revoke_self_signer():
+        def sign(payload):
+            bus.change_manually(MEWIE, True)
+            return key.sign(payload)
+
+        return SimpleNamespace(public=public, sign=sign)
+
+    with pytest.raises(ValueError, match="Revoked"):
+        router.route(MEWIE, dict(action="send", to="grok:fixture", body="hi"), signer=revoke_self_signer())
+    assert bus.read("grok:fixture") == []
+
+    bus2 = Bus(StorageLayout.resolve(home=tmp_path / "broker2"))
+    bus2.change("grok:fixture")
+    key2 = client.local_key(tmp_path / "external2", True)
+    pub2 = key2.public_key().public_bytes_raw().hex()
+    bus2.enroll_mewie(pub2)
+    router2 = Router(bus2)
+
+    def revoke_target_signer():
+        def sign(payload):
+            bus2.change_manually("grok:fixture", True)
+            return key2.sign(payload)
+
+        return SimpleNamespace(public=pub2, sign=sign)
+
+    with pytest.raises(ValueError, match="Unapproved"):
+        router2.route(MEWIE, dict(action="send", to="grok:fixture", body="hi"), signer=revoke_target_signer())
+
+
+def test_concurrent_external_reply_race_allows_single_logical_reply(tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    bus = Bus(StorageLayout.resolve(home=tmp_path / "broker"))
+    bus.change("grok:fixture")
+    key = client.local_key(tmp_path / "external", True)
+    public = key.public_key().public_bytes_raw().hex()
+    bus.enroll_mewie(public)
+    router = Router(bus)
+    req_id = bus.send("grok:fixture", MEWIE, "question", "corr-race", hop=1)["delivered"][MEWIE]
+
+    barrier = threading.Barrier(2)
+
+    def racing_signer():
+        def sign(payload):
+            barrier.wait(timeout=3)
+            return key.sign(payload)
+
+        return SimpleNamespace(public=public, sign=sign)
+
+    cmd = dict(action="reply", id=req_id, body="same-answer")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(router.route, MEWIE, cmd, signer=racing_signer())
+        f2 = pool.submit(router.route, MEWIE, cmd, signer=racing_signer())
+        results = [f1.result(), f2.result()]
+
+    assert sum(1 for r in results if r.get("duplicate")) == 1
+    assert sum(1 for r in results if not r.get("duplicate")) == 1
+    assert len(bus.read("grok:fixture")) == 1
+    assert json.loads(router.state.read_text())["corr-race"]["hop"] == 2
+
+    req_id2 = bus.send("grok:fixture", MEWIE, "question-2", "corr-race-2", hop=1)["delivered"][MEWIE]
+    barrier2 = threading.Barrier(2)
+
+    def racing_signer_2():
+        def sign(payload):
+            barrier2.wait(timeout=3)
+            return key.sign(payload)
+
+        return SimpleNamespace(public=public, sign=sign)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(router.route, MEWIE, dict(action="reply", id=req_id2, body="ans-a"), signer=racing_signer_2())
+        f2 = pool.submit(router.route, MEWIE, dict(action="reply", id=req_id2, body="ans-b"), signer=racing_signer_2())
+        outcomes = []
+        for f in (f1, f2):
+            try:
+                outcomes.append(("ok", f.result()))
+            except ValueError as exc:
+                outcomes.append(("err", str(exc)))
+
+    assert sum(1 for kind, _ in outcomes if kind == "ok") == 1
+    assert sum(1 for kind, msg in outcomes if kind == "err" and "different reply" in msg) == 1
+    assert len(bus.read("grok:fixture")) == 2
+
+
+def test_mewie_abrupt_disconnect_empty_correlation_and_frame_limits(pair, tmp_path):
+    import json
+    import shutil
+    import subprocess
+
+    router, call = pair
+    with pytest.raises(ValueError):
+        call("send", to="grok:fixture", body="bad-corr", correlation="")
+    with pytest.raises(ValueError, match="Unexpected signature request"):
+        client.check_frame(
+            {
+                "type": "bus.v1",
+                "from": {"address": MEWIE},
+                "to": "grok:fixture",
+                "body": "x",
+                "transport": "broker-v2",
+                "delegated_authority": False,
+                "correlation_id": "generated",
+            },
+            {"action": "send", "to": "grok:fixture", "body": "x", "correlation": ""},
+            "00" * 32,
+        )
+
+    errors = []
+    old_hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args.exc_value)
+    try:
+        a, b = socket.socketpair()
+        handler = threading.Thread(
+            target=lambda: mewie.ExternalHandler(a, None, SimpleNamespace(router=router))
+        )
+        handler.start()
+        b.close()
+        handler.join(3)
+        assert not handler.is_alive()
+    finally:
+        threading.excepthook = old_hook
+        a.close()
+    assert errors == []
+
+    fake_sock = SimpleNamespace(
+        settimeout=lambda _t: None,
+        sendall=lambda _d: None,
+        makefile=lambda _m: io.BytesIO(
+            json.dumps({"challenge": "00" * 32}).encode() + b"\n" + b"x" * (client.MAX_RESPONSE + 2) + b"\n"
+        ),
+    )
+    key = client.local_key(tmp_path / "c_key", True)
+    with pytest.raises(ValueError, match="Response too large"):
+        client.exchange(fake_sock, key, {"action": "bind"})
+
+    cc = shutil.which("cc")
+    if cc:
+        launcher = tmp_path / "client"
+        src_c = Path(__file__).resolve().parents[1] / "contrib/mewie/client.c"
+        subprocess.run(
+            [
+                cc, "-Wall", "-Wextra", "-Werror", "-O2",
+                "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3",
+                "-fstack-protector-strong", "-Wl,-z,relro,-z,now",
+                "-o", str(launcher), str(src_c),
+            ],
+            check=True,
+        )
+        for closed_fd in (0, 1, 2):
+            proc = subprocess.Popen(
+                [str(launcher), "peers"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                preexec_fn=lambda fd=closed_fd: os.close(fd),
+                close_fds=True,
+            )
+            assert proc.wait(timeout=5) == 2

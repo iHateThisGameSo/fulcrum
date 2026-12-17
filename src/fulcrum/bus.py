@@ -1,6 +1,7 @@
 """Local authenticated conversations over Fulcrum inboxes. Trust boundary: OS user."""
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -11,16 +12,28 @@ import sys
 import time
 import uuid
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    _CRYPTO_AVAILABLE = True
+except ModuleNotFoundError:
+    InvalidSignature = Exception
+    Ed25519PrivateKey = None
+    Ed25519PublicKey = None
+    _CRYPTO_AVAILABLE = False
 
 from fulcrum.core.identity import detect_runtime, parse_address
 from fulcrum.core.inbox import _write_envelope
 from fulcrum.desktop import desktop_instance, pending_start
 from fulcrum.storage import StorageLayout, ensure_private_dir, write_private_text
+
+
+def _require_cryptography():
+    if not _CRYPTO_AVAILABLE:
+        raise SystemExit("Install fulcrum-agents[bus] (cryptography>=40) to use the signed bus.")
 
 
 MEWIE = "muse:mewie"
@@ -43,6 +56,7 @@ def encode(data):
 
 def verify_delivery(item, recipient, message_id, peers):
     """Validate the immutable envelope, independent of expiry and current recipient access."""
+    _require_cryptography()
     if not isinstance(item, dict) or item.get("type") != "bus.v1":
         raise ValueError("Unexpected envelope type")
     frame = {k: v for k, v in item.items() if k not in ("signature", "acked", "acked_at")}
@@ -124,8 +138,10 @@ def single_open_rollout(descriptors, root, session):
 def startup_address(identity, event):
     """Resolve a native SessionStart event within the original runtime process tree."""
     fields = START_EVENTS.get(identity.runtime)
-    if identity.pid is None or fields is None or not isinstance(event, dict):
+    if identity.pid is None or fields is None:
         raise ValueError("SessionStart is supported only in native Codex and Antigravity hooks")
+    if not isinstance(event, dict):
+        raise ValueError("Invalid native SessionStart event")
     event_field, session_field = fields
     session = event.get(session_field)
     if (
@@ -161,6 +177,7 @@ def confirm(prompt):
 
 class Bus:
     def __init__(self, layout):
+        _require_cryptography()
         self.layout = layout
         self.root = layout.state_dir / "bus-v1"
         ensure_private_dir(self.root)
@@ -176,8 +193,9 @@ class Bus:
     def change(self, address, remove=False):
         address = canonical(address)
         peers = self.read_registry()
+        old_public = None
         if remove:
-            del peers[address]
+            old_public = peers.pop(address)
             path = self.root / "grok-bindings.json"
             if path.exists():
                 bindings = json.loads(path.read_text())
@@ -193,6 +211,8 @@ class Bus:
             write_private_text(self.root / public, key.private_bytes_raw().hex())
             peers[address] = public
         write_private_text(self.registry, json.dumps(peers, sort_keys=True))
+        if remove and old_public and old_public not in peers.values():
+            (self.root / old_public).unlink(missing_ok=True)
 
     def enroll_mewie(self, public):
         if not re.fullmatch("[0-9a-f]{64}", public):
@@ -300,9 +320,9 @@ class Bus:
             raise ValueError("Identity binding failed")
         return key
 
-    def prepare_reply(self, address, message_id, body, *, signer=None):
+    def prepare_reply(self, address, message_id, body, *, signer=None, _locked=False):
         """Resolve an authenticated direct request under the broker transaction."""
-        messages = self.read(address, history=True, message_id=message_id, signer=signer)
+        messages = self.read(address, history=True, message_id=message_id, signer=signer, _locked=_locked)
         if not messages or messages[0].get("notification_policy") != "wake":
             raise ValueError("No valid direct request")
         request = messages[0]
@@ -327,6 +347,58 @@ class Bus:
             raise ValueError("A different reply already exists")
         return request, frame
 
+    def build_frame(
+        self,
+        sender,
+        recipient,
+        target,
+        body,
+        correlation,
+        ttl,
+        peers,
+        *,
+        now=None,
+        message_id=None,
+        hop=None,
+        broker_wake=False,
+        in_reply_to=None,
+    ):
+        now = time.time() if now is None else now
+        mid = message_id or (reply_id(in_reply_to) if in_reply_to else str(uuid.uuid4()))
+        rt, session = parse_address(sender)
+        frame = dict(
+            schema_version=1,
+            message_id=mid,
+            created_at_epoch=now,
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            expires_at_epoch=now + ttl,
+            to=recipient,
+            type="bus.v1",
+            recipient_identity=peers[recipient],
+            correlation_id=correlation,
+            payload_is_data=True,
+            delegated_authority=False,
+            body=body,
+        )
+        frame["from"] = dict(
+            address=sender,
+            runtime=rt,
+            session_id=session,
+            verified=False,
+            shared_host=True,
+        )
+        if hop is not None:
+            frame.update(hop=hop, max_hops=4, transport="broker-v2")
+        if in_reply_to:
+            frame["in_reply_to"] = in_reply_to
+        frame["notification_policy"] = notification_policy(sender, target)
+        if frame["notification_policy"] == "wake" and broker_wake and broker_wake_target(recipient):
+            frame["wake_owner"] = "broker"
+            frame["ack_policy"] = "signed-v1"
+        if recipient == MEWIE:
+            frame["ack_policy"] = "signed-v1"
+        return frame
+
     def send(
         self, sender, target, body, correlation=None, ttl=604800, *, hop=None, broker_wake=False, in_reply_to=None, signer=None
     ):
@@ -348,39 +420,10 @@ class Bus:
                 mid = reply_id(in_reply_to) if in_reply_to else str(uuid.uuid4())
                 if in_reply_to and (box / (mid + ".json")).exists():
                     raise ValueError("Reply already exists")
-                now = time.time()
-                rt, session = parse_address(sender)
-                frame = dict(
-                    schema_version=1,
-                    message_id=mid,
-                    created_at_epoch=now,
-                    created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-                    expires_at_epoch=now + ttl,
-                    to=recipient,
-                    type="bus.v1",
-                    recipient_identity=peers[recipient],
-                    correlation_id=correlation,
-                    payload_is_data=True,
-                    delegated_authority=False,
-                    body=body,
+                frame = self.build_frame(
+                    sender, recipient, target, body, correlation, ttl, peers,
+                    message_id=mid, hop=hop, broker_wake=broker_wake, in_reply_to=in_reply_to,
                 )
-                frame["from"] = dict(
-                    address=sender,
-                    runtime=rt,
-                    session_id=session,
-                    verified=False,
-                    shared_host=True,
-                )
-                if hop is not None:
-                    frame.update(hop=hop, max_hops=4, transport="broker-v2")
-                if in_reply_to:
-                    frame["in_reply_to"] = in_reply_to
-                frame["notification_policy"] = notification_policy(sender, target)
-                if frame["notification_policy"] == "wake" and broker_wake and broker_wake_target(recipient):
-                    frame["wake_owner"] = "broker"
-                    frame["ack_policy"] = "signed-v1"
-                if recipient == MEWIE:
-                    frame["ack_policy"] = "signed-v1"
                 signature = key.sign(encode(frame)).hex()
                 _write_envelope(
                     box / (mid + ".json"),
@@ -428,32 +471,49 @@ class Bus:
         except (OSError, KeyError, ValueError, TypeError, InvalidSignature):
             return None
 
+    def build_ack_receipt(self, frame, acknowledged_at):
+        return dict(
+            type="bus.ack.v1",
+            message_id=frame["message_id"],
+            correlation_id=frame["correlation_id"],
+            sender=frame["from"]["address"],
+            recipient=frame["to"],
+            recipient_identity=frame["recipient_identity"],
+            acknowledged_at=acknowledged_at,
+        )
+
+    def write_ack_receipt(self, address, message_id, receipt, signature_hex):
+        runtime, session = parse_address(address)
+        box = self.root / "acks" / runtime / session
+        for directory in (box.parent.parent, box.parent, box):
+            ensure_private_dir(directory)
+        record = dict(receipt=receipt, signature=signature_hex)
+        write_private_text(box / (message_id + ".json"), json.dumps(record))
+
     def record_acknowledgment(self, key, frame, acknowledged_at):
         address = frame["to"]
         message_id = frame["message_id"]
         if self.acknowledgment(address, address, message_id):
             return
-        runtime, session = parse_address(address)
-        box = self.root / "acks" / runtime / session
-        for directory in (box.parent.parent, box.parent, box):
-            ensure_private_dir(directory)
-        receipt = dict(
-            type="bus.ack.v1", message_id=message_id, correlation_id=frame["correlation_id"],
-            sender=frame["from"]["address"], recipient=address,
-            recipient_identity=frame["recipient_identity"], acknowledged_at=acknowledged_at,
-        )
-        record = dict(receipt=receipt, signature=key.sign(encode(receipt)).hex())
-        write_private_text(box / (message_id + ".json"), json.dumps(record))
+        receipt = self.build_ack_receipt(frame, acknowledged_at)
+        self.write_ack_receipt(address, message_id, receipt, key.sign(encode(receipt)).hex())
 
-    def read(self, address, ack=None, history=False, message_id=None, *, signer=None):
+    def read(self, address, ack=None, history=False, message_id=None, *, signer=None, _locked=False):
         key = signer if address == MEWIE and signer else self.authenticate(address)
         peers = self.peers()
         rt, sid = parse_address(address)
         box = self.layout.inbox_dir / rt / sid
         result = []
+        if ack is not None:
+            if not isinstance(ack, str) or not SESSION_UUID.fullmatch(ack):
+                raise ValueError("No valid message matches")
+            if message_id is not None and message_id != ack:
+                raise ValueError("No valid message matches")
+            message_id = ack
         if message_id is not None and not SESSION_UUID.fullmatch(message_id):
             return result
-        with self.layout.transaction(self.layout.inbox_dir):
+        lock_ctx = nullcontext() if _locked else self.layout.transaction(self.layout.inbox_dir)
+        with lock_ctx:
             paths = (box / (message_id + ".json"),) if message_id else box.glob("*.json")
             for path in paths:
                 try:
@@ -487,7 +547,7 @@ class Bus:
                 acknowledged = receipt is not None if signed else item.get("acked")
                 if history or not acknowledged:
                     result.append(frame)
-        if ack:
+        if ack is not None:
             raise ValueError("No valid message matches")
         return sorted(result, key=lambda f: f["created_at_epoch"])
 
@@ -581,7 +641,7 @@ def start_hook(bus, identity, event, expected_runtime=None):
         if (reason == "session-id-missing" and runtime == "codex" and not identity.shared_host
                 and identity.session_id is None and identity.error == "No session ID env var set for codex"):
             instance = desktop_instance(identity.pid)
-            if instance:
+            if instance and isinstance(event, dict) and isinstance(event.get("session_id"), str):
                 sid = event["session_id"]
                 address = canonical("codex:" + sid)
                 if address in bus.revoked_addresses():
@@ -705,12 +765,18 @@ def main():
     send.add_argument("--ttl", type=int, default=604800)
     send.add_argument("--wake", action="store_true", help="Direct messages always wake. Broadcasts always queue.")
     args = parser.parse_args()
+    _require_cryptography()
     bus = Bus(StorageLayout.resolve())
     if args.action in ("enroll", "revoke"):
         address = canonical(args.address)
-        if args.action == "enroll" and address in bus.peers():
-            print("Already enrolled")
-            return
+        if args.action == "enroll":
+            if address == MEWIE:
+                raise ValueError("Use external public enrollment")
+            if address in bus.peers():
+                print("Already enrolled")
+                return
+        elif address not in bus.read_registry():
+            raise ValueError("Address is not enrolled")
         operation = "Authorize" if args.action == "enroll" else "Revoke"
         confirm(f"{operation} {address} in the Fulcrum conversation bus?")
         bus.change_manually(address, args.action == "revoke")

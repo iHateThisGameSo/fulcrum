@@ -167,3 +167,19 @@ def test_grok_runtime_explicit_env_and_inbox_roundtrip(tmp_path: Path) -> None:
     assert [m["message_id"] for m in read_messages(layout, runtime="grok", session_id="fixture-delta")] == [sent["message_id"]]
     ack_message(layout, runtime="grok", session_id="fixture-delta", message_id=sent["message_id"])
     assert read_messages(layout, runtime="grok", session_id="fixture-delta", unread_only=True) == []
+
+
+def test_conflicting_agy_session_env_vars_fail_closed(monkeypatch) -> None:
+    from fulcrum.core import identity as ident_mod
+
+    monkeypatch.setattr(ident_mod, "_proc_info_linux", lambda _pid: (1, "agy", "agy"))
+    monkeypatch.setattr(ident_mod.platform, "system", lambda: "Linux")
+    res = detect_runtime(
+        env={
+            "AGY_CONVERSATION_ID": "00000000-0000-0000-0000-000000000001",
+            "ANTIGRAVITY_CONVERSATION_ID": "00000000-0000-0000-0000-000000000002",
+        }
+    )
+    assert res.verified is False
+    assert res.session_id is None
+    assert "Conflicting" in res.error

@@ -25,8 +25,7 @@ Run `bash ci/linux.sh` on Ubuntu 24.04 x86-64 with Python 3.12 and a C compiler 
 ## Pull Request Checklist
 
 - All new code, comments, docstrings, CLI text, and docs are in English.
-- Tests pass with `python3 -m pip install -e ".[dev]"
-PYTHONPATH=src python3 -m pytest -v tests` and never mutate the developer's real `$HOME` (always use `tmp_path` via `StorageLayout.resolve(home=tmp_path)`).
+- Tests pass with `python3 -m pip install -e ".[dev]"` and `PYTHONPATH=src python3 -m pytest -v tests` and never mutate the developer's real `$HOME` (always use `tmp_path` via `StorageLayout.resolve(home=tmp_path)`).
 - Any Git test fixture strips `GIT_*` environment variables so tests cannot mutate the parent repository.
 - Adapter changes for upstream vendor updates include a regression test in `tests/test_policy.py` or `tests/test_identity_inbox.py`.
 

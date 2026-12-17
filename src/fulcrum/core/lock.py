@@ -428,38 +428,44 @@ def acquire_lock(
             conflicts=conflicts,
         )
 
-    # Fork a detached watchdog that owns the flock until release or owner exit.
+    # Double-fork a detached watchdog reparented to PID 1 so long-lived callers never accrue zombies.
     r_pipe, w_pipe = os.pipe()
-    child_pid = os.fork()
-    if child_pid == 0:
+    mid_pid = os.fork()
+    if mid_pid == 0:
         os.close(r_pipe)
         try:
             os.setsid()
-            meta = {
-                **ident,
-                "reason": reason,
-                "owner_pid": pid,
-                "owner_start": start_tok,
-                "holder_pid": os.getpid(),
-                "holder_start": pid_start_token(os.getpid()),
-                "session": session_id or f"pid:{pid}",
-                "acquired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
-            _write_meta(fd, meta)
-            os.write(w_pipe, (json.dumps(meta) + "\n").encode("utf-8"))
-            os.close(w_pipe)
+            grandchild_pid = os.fork()
+            if grandchild_pid == 0:
+                meta = {
+                    **ident,
+                    "reason": reason,
+                    "owner_pid": pid,
+                    "owner_start": start_tok,
+                    "holder_pid": os.getpid(),
+                    "holder_start": pid_start_token(os.getpid()),
+                    "session": session_id or f"pid:{pid}",
+                    "acquired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                _write_meta(fd, meta)
+                os.write(w_pipe, (json.dumps(meta) + "\n").encode("utf-8"))
+                os.close(w_pipe)
 
-            devnull = os.open(os.devnull, os.O_RDWR)
-            for std_fd in (0, 1, 2):
-                os.dup2(devnull, std_fd)
-            os.close(devnull)
-            _watchdog_loop(fd, lock_path, pid, start_tok)
+                devnull = os.open(os.devnull, os.O_RDWR)
+                for std_fd in (0, 1, 2):
+                    os.dup2(devnull, std_fd)
+                os.close(devnull)
+                _watchdog_loop(fd, lock_path, pid, start_tok)
+                os._exit(0)
+            os.close(w_pipe)
+            os.close(fd)
         finally:
             os._exit(0)
 
-    # Parent process closes its copy of fd (child keeps the flock alive) and reads metadata.
+    # Parent process reaps the intermediate child, closes fd, and reads grandchild metadata.
     os.close(w_pipe)
     os.close(fd)
+    os.waitpid(mid_pid, 0)
     raw = b""
     while True:
         chunk = os.read(r_pipe, 65536)

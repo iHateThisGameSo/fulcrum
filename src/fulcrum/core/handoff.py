@@ -238,7 +238,7 @@ def create_handoff(
 def get_handoff(layout: StorageLayout, handoff_id: str) -> dict[str, Any] | None:
     """Load a handoff by ID (case-insensitive, e.g. `H-001` or `h-001`)."""
     target_id = handoff_id.strip().upper()
-    if not layout.handoffs_dir.exists():
+    if not re.fullmatch(r"H-[0-9]+", target_id) or not layout.handoffs_dir.exists():
         return None
     for path in sorted(layout.handoffs_dir.glob(f"{target_id}-*.md")):
         meta = _parse_handoff_file(path)
@@ -456,9 +456,9 @@ def resume_handoff(
 
     if tgt == "clipboard":
         if dry_run:
-            return {"ok": True, "target": "clipboard", "packet": packet, "launched": False, "message": "Dry-run: would copy to clipboard."}
+            return {"ok": True, "id": resolved_id, "target": "clipboard", "packet": packet, "launched": False, "message": "Dry-run: would copy to clipboard."}
         copied, msg = _copy_to_clipboard(packet)
-        return {"ok": True, "target": "clipboard", "copied": copied, "message": msg, "packet": packet, "launched": False}
+        return {"ok": True, "id": resolved_id, "target": "clipboard", "copied": copied, "message": msg, "packet": packet, "launched": False}
 
     # CLI target: use cached probe (self-heal by probing if missing)
     probe = load_probe_cache(layout) or probe_all_runtimes(layout, write_cache=True)
@@ -471,6 +471,7 @@ def resume_handoff(
     if not rt_info.get("installed") or not rt_info.get("path"):
         return {
             "ok": False,
+            "id": resolved_id,
             "target": tgt,
             "launched": False,
             "degraded_to_prompt": True,
@@ -481,7 +482,7 @@ def resume_handoff(
     binary = rt_info["path"]
     cmd = [binary, packet]
     if dry_run:
-        return {"ok": True, "target": tgt, "launched": False, "command": [binary, "<resume-packet>"], "packet": packet}
+        return {"ok": True, "id": resolved_id, "target": tgt, "launched": False, "command": [binary, "<resume-packet>"], "packet": packet}
 
     proc = subprocess.run(cmd, check=False)
-    return {"ok": proc.returncode == 0, "target": tgt, "launched": True, "exit_code": proc.returncode}
+    return {"ok": proc.returncode == 0, "id": resolved_id, "target": tgt, "launched": True, "exit_code": proc.returncode}
