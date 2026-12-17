@@ -498,12 +498,29 @@ class Bus:
         receipt = self.build_ack_receipt(frame, acknowledged_at)
         self.write_ack_receipt(address, message_id, receipt, key.sign(encode(receipt)).hex())
 
-    def read(self, address, ack=None, history=False, message_id=None, *, signer=None, _locked=False):
+    def read(
+        self,
+        address,
+        ack=None,
+        history=False,
+        message_id=None,
+        *,
+        limit=None,
+        after=None,
+        signer=None,
+        _locked=False,
+    ):
         key = signer if address == MEWIE and signer else self.authenticate(address)
         peers = self.peers()
         rt, sid = parse_address(address)
         box = self.layout.inbox_dir / rt / sid
         result = []
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+        if after is not None:
+            if not isinstance(after, str) or not SESSION_UUID.fullmatch(after):
+                raise ValueError("after must be a valid message UUID")
         if ack is not None:
             if not isinstance(ack, str) or not SESSION_UUID.fullmatch(ack):
                 raise ValueError("No valid message matches")
@@ -512,6 +529,7 @@ class Bus:
             message_id = ack
         if message_id is not None and not SESSION_UUID.fullmatch(message_id):
             return result
+        after_cursor: tuple[float, str] | None = None
         lock_ctx = nullcontext() if _locked else self.layout.transaction(self.layout.inbox_dir)
         with lock_ctx:
             paths = (box / (message_id + ".json"),) if message_id else box.glob("*.json")
@@ -519,7 +537,7 @@ class Bus:
                 try:
                     item = json.loads(path.read_text())
                     frame = verify_delivery(item, address, path.stem, peers)
-                    if frame["recipient_identity"] != peers[address] or frame["expires_at_epoch"] <= time.time():
+                    if frame["recipient_identity"] != peers[address]:
                         continue
                 except (
                     KeyError,
@@ -529,6 +547,10 @@ class Bus:
                     OSError,
                     OverflowError,
                 ):
+                    continue
+                if after is not None and frame["message_id"] == after:
+                    after_cursor = (float(frame["created_at_epoch"]), str(frame["message_id"]))
+                if frame["expires_at_epoch"] <= time.time():
                     continue
                 # Only new broker wakes opt in. Older clients may have acknowledged
                 # earlier deliveries before the bus supported signed receipts.
@@ -549,7 +571,16 @@ class Bus:
                     result.append(frame)
         if ack is not None:
             raise ValueError("No valid message matches")
-        return sorted(result, key=lambda f: f["created_at_epoch"])
+        ordered = sorted(result, key=lambda f: (float(f["created_at_epoch"]), str(f["message_id"])))
+        if after is not None:
+            if after_cursor is None:
+                raise ValueError("Unknown pagination cursor")
+            ordered = [
+                f for f in ordered if (float(f["created_at_epoch"]), str(f["message_id"])) > after_cursor
+            ]
+        if limit is not None:
+            ordered = ordered[:limit]
+        return ordered
 
 
 def grok_binding(bus, identity, requested, action):
@@ -744,7 +775,10 @@ def main():
     runtime_approval.add_argument("decision", choices=("allow", "deny"))
     actions.add_parser("peers")
     actions.add_parser("bind")
-    actions.add_parser("read").add_argument("--history", action="store_true")
+    read_parser = actions.add_parser("read")
+    read_parser.add_argument("--history", action="store_true")
+    read_parser.add_argument("--limit", type=int, default=None, help="Maximum messages to return")
+    read_parser.add_argument("--after", default=None, help="Return messages strictly after this message UUID")
     actions.add_parser("ack").add_argument("id")
     ack_receipt = actions.add_parser("ack-receipt", help="Read a recipient's signed acknowledgment")
     ack_receipt.add_argument("recipient")

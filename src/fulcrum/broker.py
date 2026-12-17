@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import socketserver
+import sqlite3
 import struct
 import sys
 import threading
@@ -21,6 +22,7 @@ except ModuleNotFoundError:
     InvalidSignature = Exception
     Ed25519PublicKey = None
 
+from fulcrum.broker_events import BrokerEventsBridge
 from fulcrum.core.identity import _classify_process, _proc_info_linux
 from fulcrum.core.inbox import _write_envelope
 from fulcrum.storage import ensure_private_dir, write_private_text
@@ -114,6 +116,7 @@ class Router:
         self.traffic = collections.defaultdict(collections.deque)
         self.state = bus.root / "routing.json"
         self.wakes = WakeQueue(bus)
+        self.events = BrokerEventsBridge(bus)
 
     def _sync_reply_hop(self, corr, hop, now):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}
@@ -128,7 +131,16 @@ class Router:
     def _dispatch_wake(self, addr, target, corr, result):
         if result["notification_policy"] == "wake":
             message_id = result["delivered"][target]
-            if broker_wake_target(target):
+            try:
+                mode = self.events.route_mode(target)
+            except sqlite3.Error:
+                result["notification"] = "events-error"
+                result["wake_status"] = "events-error"
+                return result
+            if mode == "active":
+                result["notification"] = "events-queued"
+                result["wake_status"] = "events-active"
+            elif broker_wake_target(target):
                 status, _ = self.wakes.attempt(target, message_id)
                 result["notification"] = status if status in {"forwarded", "queue-accepted"} else "inbox"
                 result["wake_status"] = status
@@ -180,6 +192,7 @@ class Router:
                 if not item.get("acked") or item.get("acked_at") != acked_at:
                     item.update(acked=True, acked_at=acked_at)
                     _write_envelope(path, item)
+                self.events.on_ack(addr, ack_id)
                 return {"acked": ack_id}
             acknowledged_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             receipt = self.bus.build_ack_receipt(frame, acknowledged_at)
@@ -210,6 +223,7 @@ class Router:
                 final_at = acknowledged_at
             item.update(acked=True, acked_at=final_at)
             _write_envelope(path, item)
+            self.events.on_ack(addr, ack_id)
             return {"acked": ack_id}
 
     def _route_external_send(self, addr, cmd, signer):
@@ -315,6 +329,18 @@ class Router:
                 notification_policy=frame["notification_policy"],
                 hop=frame["hop"],
             )
+            self.events.on_delivery(
+                addr,
+                target,
+                frame["message_id"],
+                corr,
+                frame["hop"],
+                frame["created_at_epoch"],
+                frame["expires_at_epoch"],
+                notification_policy=frame["notification_policy"],
+                is_reply=(parent is not None),
+                parent_id=(parent["message_id"] if parent else None),
+            )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)
 
@@ -355,14 +381,27 @@ class Router:
             if action == "peers":
                 return sorted(self.bus.peers())
             if action == "read":
-                return self.bus.read(addr, history=cmd.get("history", False), signer=signer)
+                if not set(cmd) <= {"action", "history", "limit", "after"}:
+                    raise ValueError("Unsupported command or routing override")
+                history = cmd.get("history", False)
+                if not isinstance(history, bool):
+                    raise ValueError("history must be a boolean")
+                return self.bus.read(
+                    addr,
+                    history=history,
+                    limit=cmd.get("limit"),
+                    after=cmd.get("after"),
+                    signer=signer,
+                )
             if action == "ack":
                 if set(cmd) != {"action", "id"}:
                     raise ValueError("Unsupported command or routing override")
                 ack_id = cmd["id"]
                 if not isinstance(ack_id, str) or not SESSION_UUID.fullmatch(ack_id):
                     raise ValueError("No valid message matches")
-                return self.bus.read(addr, ack=ack_id, message_id=ack_id, signer=signer)
+                acked = self.bus.read(addr, ack=ack_id, message_id=ack_id, signer=signer)
+                self.events.on_ack(addr, ack_id)
+                return acked
             if action == "ack-receipt":
                 return self.bus.acknowledgment(addr, canonical(cmd["recipient"]), cmd["id"])
             if action == "wake-retry":
@@ -431,6 +470,19 @@ class Router:
             write_private_text(self.state, json.dumps(state))
             window.extend([now] * count)
             result["hop"] = thread["hop"]
+            for rec, mid in result["delivered"].items():
+                self.events.on_delivery(
+                    addr,
+                    rec,
+                    mid,
+                    corr,
+                    result["hop"],
+                    now,
+                    now + ttl,
+                    notification_policy=result["notification_policy"],
+                    is_reply=(parent is not None),
+                    parent_id=(parent["message_id"] if parent else None),
+                )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)
 
@@ -453,6 +505,8 @@ class Handler(socketserver.StreamRequestHandler):
             reply = dict(result=router.route(addr, cmd))
         except (KeyError, InvalidSignature, TypeError, AttributeError, IndexError):
             reply = {"error": "Authentication or request rejected"}
+        except sqlite3.Error:
+            reply = {"error": "Dispatch state unavailable"}
         except ValueError as exc:
             reply = {"error": str(exc)[:140]}
         except OSError:
@@ -497,6 +551,7 @@ def main():
             server.serve_forever()
         finally:
             stop.set()
+            server.router.events.close()
             if extra:
                 extra.shutdown()
                 extra.server_close()

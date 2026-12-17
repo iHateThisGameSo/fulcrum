@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from fulcrum.broker_events import event_handled_message_ids_ro, read_route_modes_ro, route_for_runtime_address
 from fulcrum.storage import StorageLayout
 
 DEFAULTS: dict[str, Any] = {
@@ -181,14 +182,33 @@ def plan(
     first_run = not state.get("initialized")
     notified = state["notified"]
     enrolled = enrolled_addresses(cfg, inbox=inbox)
+    bus_dir = (
+        Path(cfg["peers_file"]).expanduser().parent
+        if cfg["peers_file"]
+        else ((inbox.parent / "bus-v1") if inbox is not None else (_state_root() / "bus-v1"))
+    )
+    dispatch_db = bus_dir / "dispatch.sqlite3"
+    gemini_root = StorageLayout.resolve().home / ".gemini"
+    route_modes = read_route_modes_ro(dispatch_db)
+    handled_ids = event_handled_message_ids_ro(dispatch_db, [m["message_id"] for m in unread])
     grok_names = cfg["grok_names"]
     unenrolled = 0
     excluded: dict[str, int] = {}
+    excluded_events: dict[str, int] = {}
     announce: list[dict[str, Any]] = []
     seeded: list[dict[str, Any]] = []
     for msg in unread:
         if msg.get("notification_policy") in ("quiet", "queue") or msg.get("wake_owner") == "broker":
             continue
+        if msg["message_id"] in handled_ids:
+            excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
+            continue
+        try:
+            if route_modes.get(route_for_runtime_address(msg["to"], gemini_root=gemini_root)) == "active":
+                excluded_events[msg["to"]] = excluded_events.get(msg["to"], 0) + 1
+                continue
+        except ValueError:
+            pass
         if enrolled is not None and msg["to"] not in enrolled:
             unenrolled += 1
             continue
@@ -230,6 +250,7 @@ def plan(
         "by_to": by_to,
         "unenrolled": unenrolled,
         "excluded_by_grok_names": excluded,
+        "excluded_by_active_events": excluded_events,
     }
 
 

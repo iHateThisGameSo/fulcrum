@@ -224,6 +224,7 @@ def run_cycle(
         decision = plan(unread, state, cfg, now, inbox=paths["inbox"])
         by_to = decision["by_to"]
         summary["excluded_by_grok_names"] = decision["excluded_by_grok_names"]
+        summary["excluded_by_active_events"] = decision["excluded_by_active_events"]
         if dry_run:
             for address, count in decision["excluded_by_grok_names"].items():
                 out(f"DRY-RUN excluded by grok_names: {address} ({count} pending)")
@@ -416,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"addresses": boxes, "unread": counts, "initialized": state["initialized"],
                           "webhook_configured": bool(cfg["webhook_url"]), "grok_due": grok_due,
                           "excluded_by_grok_names": decision["excluded_by_grok_names"],
+                          "excluded_by_active_events": decision["excluded_by_active_events"],
                           "failures": state["failures"], "tracked": len(state["notified"]), "done": len(state["done"])}, indent=1))
         return 0
     summary = run_cycle(paths, cfg, Effects(cfg), dry_run=args.dry_run)

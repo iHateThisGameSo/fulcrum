@@ -1,4 +1,4 @@
-# Client capabilities in Fulcrum 0.2
+# Client capabilities in Fulcrum 0.3
 
 [Quickstart](../README.md) · [Signed messaging](session-bus.md) · [Notifications](notify.md)
 
@@ -14,18 +14,18 @@ The core runs on Linux and macOS. A handoff stays on the machine where you creat
 | Grok Bot with a local shell | Run `fulcrum handoff new "Review invoices" --runtime grok:example` to label a handoff. The label does not authenticate the session. |
 | MuseGadget | Use the optional [Mewie command](mewie.md) for the signed inbox. It does not launch a handoff. |
 
-## Signed bus and wake support
+## Signed bus and wake support (simulated vs live status)
 
-The Linux broker authenticates enrolled peers. CLI or MCP access to core features alone does not confer a signed identity. A shared MCP server cannot select another session's signing identity.
+The Linux broker authenticates enrolled peers. Routes verified only with synthetic test adapters remain marked `limited` until proven end-to-end against live endpoints. Run `fulcrum events routes` to inspect per-route mode (`legacy`, `observe`, or `active`) and live verification status.
 
-| Destination | Setup | What a sender can expect |
-| --- | --- | --- |
-| Local Codex | Native startup hook and verified terminal | The queue may accept a notice before a turn starts. Check the receipt separately. |
-| Remote Codex | Requires a route to the owning host | No automatic durable-host routing. A locally unresolved thread may still exist remotely. |
-| Antigravity desktop | Native startup hook and broker-only GUI adapter | The adapter can forward a wake notice. A forwarded notice does not establish a reply. |
-| Antigravity CLI | Native startup hook | Enrollment is supported. Without a separate compatible endpoint the message waits in the inbox. |
-| Grok Bot | Bind the original conversation once | An optional HTTPS webhook can notify the receiver. Automatic first-turn confirmation is unverified. |
-| Mewie | Separate Linux account and restricted socket | Reads on request. Supports signed replies and acknowledgments, with no autonomous wake. |
+| Destination | Setup | Simulated CI | Live status | What a sender can expect |
+| --- | --- | --- | --- | --- |
+| Local Codex | Native startup hook and verified terminal | Verified | Partial (idle/busy queue acceptance separated from native turn) | Busy sessions stay queued instead of blind-replaying. Check `ack-receipt` separately. |
+| Remote Codex | Explicit authorized remote endpoint | Verified (fail-closed queue) | Limited (no live durable host route in bundle) | Fails closed to persistent queue; never starts a substitute local daemon. |
+| Antigravity desktop | Native startup hook and broker-only GUI adapter | Verified | Partial (adapter forwarding proven) | Forwarded notices do not imply native turn start or reply. |
+| Antigravity CLI | Separate CLI enrollment and endpoint | Verified (isolated queue) | Limited (no live CLI endpoint bundled) | Keeps CLI separate from GUI and never redirects to the GUI sidecar. |
+| Grok Bot | Bind original conversation and HMAC webhook | Verified (micro-batch HMAC) | Limited (webhook HTTP 200 distinct from wake) | HTTP 200 confirms webhook receipt only; deterministic monitor remains active for pending work. |
+| Mewie | Separate Linux account and restricted socket | Verified (pull-only queue) | Partial (pull on request) | Reads when called; never reprovisions or opens serial devices. |
 
 Other clients can still use the core handoff, lock and unsigned inbox interfaces. Broadcasts and self-messages queue silently.
 

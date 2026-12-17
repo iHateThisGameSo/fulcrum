@@ -1,0 +1,19 @@
+[Unit]
+Description=Fulcrum event-driven per-route dispatch worker
+After=fulcrum-bus.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/fulcrum-events
+Nice=5
+UMask=0077
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=24
+
+[Install]
+WantedBy=default.target

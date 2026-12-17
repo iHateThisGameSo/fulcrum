@@ -329,3 +329,93 @@ def test_revoke_unlinks_private_key_and_prevalidates_before_confirm(network, mon
         monkeypatch.setattr(bus.sys, "argv", argv)
         with pytest.raises(ValueError):
             bus.main()
+
+
+def test_read_pagination_limit_after_and_validation(network):
+    alice = "codex:00000000-0000-0000-0000-0000000000a1"
+    bob = "codex:00000000-0000-0000-0000-0000000000b2"
+    network.change(alice)
+    network.change(bob)
+    ids = []
+    for i in range(5):
+        sent = network.send(alice, bob, f"msg-{i}", correlation="00000000-0000-0000-0000-0000000000c3")
+        ids.append(sent["delivered"][bob])
+
+    page1 = network.read(bob, limit=2)
+    assert [m["message_id"] for m in page1] == ids[:2]
+
+    page2 = network.read(bob, limit=2, after=page1[-1]["message_id"])
+    assert [m["message_id"] for m in page2] == ids[2:4]
+
+    # Acknowledge page1; unread pagination using the acked cursor still resumes strictly after it.
+    for msg in page1:
+        assert network.read(bob, ack=msg["message_id"]) == {"acked": msg["message_id"]}
+    page2_after_ack = network.read(bob, limit=2, after=page1[-1]["message_id"])
+    assert [m["message_id"] for m in page2_after_ack] == ids[2:4]
+
+    page3 = network.read(bob, history=True, limit=2, after=page2[-1]["message_id"])
+    assert [m["message_id"] for m in page3] == ids[4:]
+    assert network.read(bob, history=True, limit=2, after=page3[-1]["message_id"]) == []
+
+    for bad_limit in (0, -3, True, "2"):
+        with pytest.raises(ValueError, match="limit"):
+            network.read(bob, limit=bad_limit)
+    with pytest.raises(ValueError, match="after"):
+        network.read(bob, after="not-a-uuid")
+    with pytest.raises(ValueError, match="cursor"):
+        network.read(bob, after="00000000-0000-4000-8000-999999999999")
+
+
+def test_read_pagination_tiebreak_expired_cursor_broker_and_cli(network, monkeypatch, capsys):
+    from fulcrum import broker
+
+    alice = "codex:00000000-0000-0000-0000-0000000000c1"
+    bob = "codex:00000000-0000-0000-0000-0000000000d2"
+    network.change(alice)
+    network.change(bob)
+    corr = "00000000-0000-0000-0000-0000000000e3"
+    m1 = network.send(alice, bob, "first", correlation=corr, ttl=5)["delivered"][bob]
+    m2 = network.send(alice, bob, "second", correlation=corr, ttl=600)["delivered"][bob]
+    m3 = network.send(alice, bob, "third", correlation=corr, ttl=600)["delivered"][bob]
+
+    # Force identical created_at_epoch on m2 and m3 to verify deterministic message_id tie-breaking.
+    box = network.layout.inbox_dir / "codex" / "00000000-0000-0000-0000-0000000000d2"
+    shared_ts = 1700000000.0
+    for mid, exp in ((m2, 9999999999.0), (m3, 9999999999.0)):
+        raw = bus.json.loads((box / f"{mid}.json").read_text())
+        raw["created_at_epoch"] = shared_ts
+        raw["expires_at_epoch"] = exp
+        payload = {k: v for k, v in raw.items() if k not in ("signature", "acked", "acked_at")}
+        raw["signature"] = network.authenticate(alice).sign(bus.encode(payload)).hex()
+        (box / f"{mid}.json").write_text(bus.json.dumps(raw))
+    raw1 = bus.json.loads((box / f"{m1}.json").read_text())
+    raw1["created_at_epoch"] = shared_ts - 10.0
+    raw1["expires_at_epoch"] = 1.0  # already expired cursor
+    payload1 = {k: v for k, v in raw1.items() if k not in ("signature", "acked", "acked_at")}
+    raw1["signature"] = network.authenticate(alice).sign(bus.encode(payload1)).hex()
+    (box / f"{m1}.json").write_text(bus.json.dumps(raw1))
+
+    # Expired cursor m1 still yields m2 and m3 ordered deterministically by message_id.
+    ordered_pair = sorted([m2, m3])
+    router = broker.Router(network)
+    page_a = router.route(bob, {"action": "read", "limit": 1, "after": m1})
+    assert [m["message_id"] for m in page_a] == [ordered_pair[0]]
+    page_b = router.route(bob, {"action": "read", "limit": 2, "after": ordered_pair[0]})
+    assert [m["message_id"] for m in page_b] == [ordered_pair[1]]
+
+    # Strict Router validation rejects non-bool history and unexpected keys.
+    with pytest.raises(ValueError, match="boolean"):
+        router.route(bob, {"action": "read", "history": "false"})
+    with pytest.raises(ValueError, match="Unsupported"):
+        router.route(bob, {"action": "read", "extra": 1})
+
+    # Exercise bus.main() CLI flags --limit / --after.
+    from fulcrum.core.identity import RuntimeIdentity
+
+    monkeypatch.setattr(bus, "StorageLayout", type("_L", (), {"resolve": staticmethod(lambda: network.layout)}))
+    monkeypatch.setattr(bus, "detect_runtime", lambda: RuntimeIdentity("local", "codex", bob.split(":")[1], True))
+    monkeypatch.setattr(broker, "request", lambda b, addr, cmd: router.route(addr, cmd))
+    monkeypatch.setattr(bus.sys, "argv", ["bus", "read", "--limit", "1", "--after", m1])
+    bus.main()
+    cli_out = bus.json.loads(capsys.readouterr().out)
+    assert [m["message_id"] for m in cli_out] == [ordered_pair[0]]
