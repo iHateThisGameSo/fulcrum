@@ -329,3 +329,38 @@ def test_revoke_unlinks_private_key_and_prevalidates_before_confirm(network, mon
         monkeypatch.setattr(bus.sys, "argv", argv)
         with pytest.raises(ValueError):
             bus.main()
+
+
+def test_read_pagination_limit_after_and_validation(network):
+    alice = "codex:00000000-0000-0000-0000-0000000000a1"
+    bob = "codex:00000000-0000-0000-0000-0000000000b2"
+    network.change(alice)
+    network.change(bob)
+    ids = []
+    for i in range(5):
+        sent = network.send(alice, bob, f"msg-{i}", correlation="00000000-0000-0000-0000-0000000000c3")
+        ids.append(sent["delivered"][bob])
+
+    page1 = network.read(bob, limit=2)
+    assert [m["message_id"] for m in page1] == ids[:2]
+
+    page2 = network.read(bob, limit=2, after=page1[-1]["message_id"])
+    assert [m["message_id"] for m in page2] == ids[2:4]
+
+    # Acknowledge page1; unread pagination using the acked cursor still resumes strictly after it.
+    for msg in page1:
+        assert network.read(bob, ack=msg["message_id"]) == {"acked": msg["message_id"]}
+    page2_after_ack = network.read(bob, limit=2, after=page1[-1]["message_id"])
+    assert [m["message_id"] for m in page2_after_ack] == ids[2:4]
+
+    page3 = network.read(bob, history=True, limit=2, after=page2[-1]["message_id"])
+    assert [m["message_id"] for m in page3] == ids[4:]
+    assert network.read(bob, history=True, limit=2, after=page3[-1]["message_id"]) == []
+
+    for bad_limit in (0, -3, True, "2"):
+        with pytest.raises(ValueError, match="limit"):
+            network.read(bob, limit=bad_limit)
+    with pytest.raises(ValueError, match="after"):
+        network.read(bob, after="not-a-uuid")
+    with pytest.raises(ValueError, match="cursor"):
+        network.read(bob, after="00000000-0000-4000-8000-999999999999")

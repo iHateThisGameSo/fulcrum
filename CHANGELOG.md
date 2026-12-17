@@ -1,3 +1,9 @@
+# Fulcrum 0.3.0
+
+- Add SQLite WAL event-driven dispatch engine (`fulcrum.events` and `fulcrum.events_adapters`) with persist-before-signal guarantees, seven explicit lifecycle states, atomic per-route leases, FIFO conversation ordering, round-robin fairness, and zero-blind-resend `uncertain` reconciliation.
+- Support `--limit` and `--after` cursor pagination in `fulcrum-bus read` while preserving `v0.2.x` signed envelope and receipt formats.
+- Add `fulcrum events dispatch-metrics` and `fulcrum events routes` read-only telemetry and route-mode inspection commands.
+
 # Fulcrum 0.2.1
 
 - Preserve signed `bus.v1` envelopes and historical acknowledgments during `fulcrum heal` while reporting planned unsigned inbox pruning in `--dry-run`.

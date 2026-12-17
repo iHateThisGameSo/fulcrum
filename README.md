@@ -50,6 +50,7 @@ Test two deliveries of the same event
 | Prepare instructions for a browser chat | `fulcrum bridge --gui all` |
 | Check local policy and client configuration | `fulcrum doctor` |
 | Preview repairs before applying them | `fulcrum heal --dry-run` |
+| Inspect event-driven dispatch metrics and route modes | `fulcrum events dispatch-metrics` and `fulcrum events routes` |
 
 Locks coordinate processes that use the same Fulcrum scope. For shared rules, review your existing files before running `fulcrum init`. It creates policy and bridge files in your home directory and makes `AGENTS.md` read-only by default. The handoff example works without initialization. On an uninitialized account, `doctor` and the repair preview can report missing policy files.
 

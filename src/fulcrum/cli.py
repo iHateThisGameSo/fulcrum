@@ -38,6 +38,7 @@ from fulcrum.core.policy import (
     policy_unlock,
     render_gui_bridge,
 )
+from fulcrum.events import run_cli_events
 from fulcrum.mcp.server import render_mcp_client_config, serve_stdio
 from fulcrum.storage import StorageLayout
 
@@ -399,6 +400,10 @@ def _cmd_lock(args: argparse.Namespace, layout: StorageLayout) -> int:
     return USAGE_ERROR
 
 
+def _cmd_events(args: argparse.Namespace, layout: StorageLayout) -> int:
+    return run_cli_events(args.events_cmd, layout, db_path=args.db)
+
+
 def _cmd_mcp(args: argparse.Namespace, layout: StorageLayout) -> int:
     if args.mcp_cmd == "serve":
         return serve_stdio(layout)
@@ -576,6 +581,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc = mcp_sub.add_parser("config", help="Print MCP config snippet for GUI/CLI clients.")
     p_mc.add_argument("client", choices=["json", "claude", "chatgpt", "gemini", "agy", "codex"], default="json", nargs="?")
 
+    # events
+    p_ev = sub.add_parser("events", help="Inspect v0.3.0 event-driven dispatch metrics and route status.")
+    ev_sub = p_ev.add_subparsers(dest="events_cmd", required=True)
+    for name in ("dispatch-metrics", "routes"):
+        sub_p = ev_sub.add_parser(name)
+        sub_p.add_argument("--db", default=None, help="Optional dispatch SQLite DB path.")
+
     return parser
 
 
@@ -604,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         "inbox": _cmd_inbox,
         "lock": _cmd_lock,
         "mcp": _cmd_mcp,
+        "events": _cmd_events,
     }
     handler = dispatch.get(args.command)
     if handler is None:
