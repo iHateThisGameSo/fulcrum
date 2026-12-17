@@ -340,6 +340,7 @@ class Router:
                 notification_policy=frame["notification_policy"],
                 is_reply=(parent is not None),
                 parent_id=(parent["message_id"] if parent else None),
+                body=cmd["body"],
             )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)
@@ -482,6 +483,7 @@ class Router:
                     notification_policy=result["notification_policy"],
                     is_reply=(parent is not None),
                     parent_id=(parent["message_id"] if parent else None),
+                    body=cmd["body"],
                 )
             print(json.dumps(dict(sender=addr, to=target, **result)), flush=True)
         return self._dispatch_wake(addr, target, corr, result)

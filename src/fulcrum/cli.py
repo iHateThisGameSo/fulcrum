@@ -34,6 +34,7 @@ from fulcrum.events import run_cli_events
 from fulcrum.events_store import register_events_parser
 from fulcrum.mcp.server import render_mcp_client_config, serve_stdio
 from fulcrum.storage import StorageLayout
+from fulcrum.triage_worker import cli_triage, register_triage_parser
 
 
 def _emit(data: Any, *, as_json: bool) -> None:
@@ -305,6 +306,10 @@ def _cmd_events(args: argparse.Namespace, layout: StorageLayout) -> int:
     )
 
 
+def _cmd_triage(args: argparse.Namespace, layout: StorageLayout) -> int:
+    return cli_triage(args, layout)
+
+
 def _cmd_mcp(args: argparse.Namespace, layout: StorageLayout) -> int:
     if args.mcp_cmd == "serve":
         return serve_stdio(layout)
@@ -439,6 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("client", choices=["json", "claude", "chatgpt", "gemini", "agy", "codex"], default="json", nargs="?")
 
     register_events_parser(sub)
+    register_triage_parser(sub)
 
     return parser
 
@@ -469,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         "lock": _cmd_lock,
         "mcp": _cmd_mcp,
         "events": _cmd_events,
+        "triage": _cmd_triage,
     }
     handler = dispatch.get(args.command)
     if handler is None:

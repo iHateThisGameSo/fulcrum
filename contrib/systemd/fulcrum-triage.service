@@ -1,0 +1,20 @@
+[Unit]
+Description=Fulcrum optional local triage worker (off or observe mode by default)
+After=fulcrum-bus.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/fulcrum-triage --mode off --backend arc
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=16
+
+[Install]
+WantedBy=default.target

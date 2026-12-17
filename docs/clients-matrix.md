@@ -1,4 +1,4 @@
-# Client capabilities in Fulcrum 0.3
+# Client capabilities in Fulcrum 0.4
 
 [Quickstart](../README.md) · [Signed messaging](session-bus.md) · [Notifications](notify.md)
 

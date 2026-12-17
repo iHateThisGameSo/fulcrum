@@ -1,15 +1,15 @@
 # Fulcrum
 
-[![Linux CI](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml)  [**Download v0.3.0**](https://github.com/persiopucci/fulcrum/releases/tag/v0.3.0) · [Supported clients](docs/clients-matrix.md) · [Release notes](CHANGELOG.md) · [Apache 2.0](LICENSE)
+[![Linux CI](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/persiopucci/fulcrum/actions/workflows/ci.yml)  [**Download v0.4.0**](https://github.com/persiopucci/fulcrum/releases/tag/v0.4.0) · [Supported clients](docs/clients-matrix.md) · [Release notes](CHANGELOG.md) · [Apache 2.0](LICENSE)
 
 **Pick up a coding task in another agent without reconstructing the conversation.** Fulcrum saves the goal, decisions, blockers and next step as local Markdown. You can resume by topic, share a handoff through MCP, or paste it into a web chat.
 
 ## Try a handoff
 
-Install the [released wheel](https://github.com/persiopucci/fulcrum/releases/tag/v0.3.0) with Python 3.10+ on Linux or macOS. The core uses the Python standard library. The example uses [pipx](https://pipx.pypa.io/stable/) to keep the command in its own environment.
+Install the [released wheel](https://github.com/persiopucci/fulcrum/releases/tag/v0.4.0) with Python 3.10+ on Linux or macOS. The core uses the Python standard library. The example uses [pipx](https://pipx.pypa.io/stable/) to keep the command in its own environment.
 
 ```bash
-pipx install https://github.com/persiopucci/fulcrum/releases/download/v0.3.0/fulcrum_agents-0.3.0-py3-none-any.whl
+pipx install https://github.com/persiopucci/fulcrum/releases/download/v0.4.0/fulcrum_agents-0.4.0-py3-none-any.whl
 fulcrum --version
 ```
 
@@ -51,6 +51,7 @@ Test two deliveries of the same event
 | Check local policy and client configuration | `fulcrum doctor` |
 | Preview repairs before applying them | `fulcrum heal --dry-run` |
 | Inspect event-driven dispatch metrics and route modes | `fulcrum events dispatch-metrics` and `fulcrum events routes` |
+| Control optional local message triage (`off` by default) | `fulcrum triage status`, `fulcrum triage set-mode observe`, and `fulcrum triage suggestions` |
 
 Locks coordinate processes that use the same Fulcrum scope. For shared rules, review your existing files before running `fulcrum init`. It creates policy and bridge files in your home directory and makes `AGENTS.md` read-only by default. The handoff example works without initialization. On an uninitialized account, `doctor` and the repair preview can report missing policy files.
 
@@ -71,4 +72,4 @@ A stored message, a queued notification and a signed acknowledgment are separate
 
 By default, handoffs live in `~/.local/state/fulcrum/handoffs/`. The bus keeps its registry and signing material under `~/.local/state/fulcrum/bus-v1/`. Keep these directories private. Review handoffs and traces before sharing them. Optional launchers and notification adapters can send data to the clients and services you configure.
 
-[Contributing and running the checks](CONTRIBUTING.md) · [Source archive](https://github.com/persiopucci/fulcrum/archive/refs/tags/v0.3.0.tar.gz)
+[Contributing and running the checks](CONTRIBUTING.md) · [Source archive](https://github.com/persiopucci/fulcrum/archive/refs/tags/v0.4.0.tar.gz)

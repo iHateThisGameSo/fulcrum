@@ -1,3 +1,9 @@
+# Fulcrum 0.4.0
+
+- Add optional, off-by-default out-of-process local triage (`fulcrum.triage`, `fulcrum.triage_arc`, and `fulcrum.triage_worker`) with `off`, `observe`, and opt-in `suggest` modes, automatic fail-closed circuit breaking, zero bus delivery or revocation authority, and zero persistence of message text or embeddings.
+- Support deterministic zero-model rules (`rules-v1`) alongside loopback-only OpenAI-compatible embedding/reranking (`arc-qwen-v1`) isolated from `fulcrum-broker` over `AF_UNIX` (`triage-feed.sock` and `triage-ctl.sock`).
+- Add `fulcrum-triage` service CLI (`contrib/systemd/fulcrum-triage.service`) and `fulcrum triage status|set-mode|suggestions` controls for hot-disabling without restarting the broker.
+
 # Fulcrum 0.3.0
 
 - Add SQLite WAL event-driven dispatch engine (`fulcrum.events`, `fulcrum.events_store`, `fulcrum.events_adapters`, and `fulcrum.broker_events`) with persist-before-signal guarantees, seven explicit lifecycle states, atomic per-route leases, FIFO conversation ordering, round-robin fairness, and zero-blind-resend `uncertain` reconciliation.
