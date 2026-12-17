@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import socket
 import ssl
 import time
 from collections.abc import Callable, Sequence
@@ -24,17 +25,24 @@ VALID_ROUTES: tuple[str, ...] = (
 
 
 def route_for_address(address: str, *, is_remote: bool = False, agy_mode: str = "gui") -> str:
-    """Resolve canonical Fulcrum route name for a target session address."""
+    """Resolve canonical Fulcrum route name for a target session address (fail closed)."""
+    if ":" not in address:
+        raise ValueError(f"Invalid session address {address!r}")
     runtime = address.split(":", 1)[0].strip().lower()
     if runtime == "codex":
         return "codex_remote" if is_remote else "codex_local"
     if runtime == "agy":
-        return "agy_cli" if agy_mode == "cli" else "agy_gui"
+        if agy_mode == "cli":
+            return "agy_cli"
+        if agy_mode == "gui":
+            return "agy_gui"
+        raise ValueError(f"Unsupported agy_mode {agy_mode!r}")
     if runtime == "grok":
         return "grok"
     if runtime == "muse":
         return "muse_mewie"
-    return "codex_local"
+    raise ValueError(f"Unsupported runtime {runtime!r}")
+
 
 AdapterOutcome = Literal[
     "accepted",
@@ -116,10 +124,7 @@ class CodexDesktopAdapter:
         return self._submitter(item)
 
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        if self._session_probe is None:
-            return None
-        state = self._session_probe(item.recipient)
-        return "accepted" if state in ("idle", "busy") else None
+        return None
 
 
 class CodexRemoteAdapter:
@@ -141,7 +146,6 @@ class CodexRemoteAdapter:
         batch: Sequence[DispatchTarget] | None = None,
     ) -> AdapterResult:
         if not self._endpoint or self._submitter is None:
-            # Never substitute a local daemon for an unauthorized or missing remote route.
             return AdapterResult(outcome="unavailable", reason="no_authorized_remote_endpoint")
         return self._submitter(self._endpoint, item)
 
@@ -168,14 +172,13 @@ class AgyGuiAdapter:
         batch: Sequence[DispatchTarget] | None = None,
     ) -> AdapterResult:
         if self._socket_exists is not None and not self._socket_exists():
-            return AdapterResult(outcome="unavailable", reason="agy_sidecar_socket_missing")
+            return AdapterResult(outcome="pre_send_failed", reason="agy_sidecar_socket_missing")
         if self._forwarder is None:
             return AdapterResult(outcome="unavailable", reason="no_agy_gui_forwarder")
         return self._forwarder(item)
 
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
-        if self._socket_exists is not None and not self._socket_exists():
-            return "unavailable"
+        # Socket state cannot disprove a prior in-flight write; never induce blind resends.
         return None
 
 
@@ -228,7 +231,7 @@ class GrokWebhookAdapter:
         self._use_tls = use_tls
         self._secret = secret
         self._timeout_s = max(0.2, float(timeout_s))
-        self._max_batch = max(1, min(64, int(max_batch)))
+        self.max_batch = max(1, min(64, int(max_batch)))
         self._transport = transport
 
     def dispatch(
@@ -238,54 +241,64 @@ class GrokWebhookAdapter:
     ) -> AdapterResult:
         if not self._host and self._transport is None:
             return AdapterResult(outcome="pre_send_failed", reason="webhook_not_configured")
+        if self._transport is None and not self._use_tls and self._host not in ("127.0.0.1", "localhost", "::1"):
+            return AdapterResult(outcome="refused", reason="plaintext_non_loopback_forbidden")
         if self._secret is None or len(self._secret) == 0:
             return AdapterResult(outcome="pre_send_failed", reason="webhook_secret_missing")
 
         t0 = time.monotonic()
-        items = list(batch[: self._max_batch]) if batch else [item]
-        payload = json.dumps(
-            {
-                "type": "fulcrum.wake.batch.v1",
-                "count": len(items),
-                "events": [
-                    {
-                        "message_id": ev.message_id,
-                        "to": ev.recipient,
-                        "sender": ev.sender,
-                        "correlation_id": ev.correlation_id,
-                        "hop": ev.hop,
-                        "created_at_epoch": ev.created_at_epoch,
-                        "expires_at_epoch": ev.expires_at_epoch,
-                    }
-                    for ev in items
-                ],
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
+        items = list(batch[: self.max_batch]) if batch else [item]
+        try:
+            payload = json.dumps(
+                {
+                    "type": "fulcrum.wake.batch.v1",
+                    "count": len(items),
+                    "events": [
+                        {
+                            "message_id": ev.message_id,
+                            "to": ev.recipient,
+                            "sender": ev.sender,
+                            "correlation_id": ev.correlation_id,
+                            "hop": ev.hop,
+                            "created_at_epoch": ev.created_at_epoch,
+                            "expires_at_epoch": ev.expires_at_epoch,
+                        }
+                        for ev in items
+                    ],
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            return AdapterResult(outcome="refused", reason=f"invalid_payload:{type(exc).__name__}")
+
         sig = hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
-        headers = {
-            "Content-Type": "application/json",
-            "X-Fulcrum-Signature": f"sha256={sig}",
-        }
+        headers = {"Content-Type": "application/json", "X-Fulcrum-Signature": f"sha256={sig}"}
         batch_ms = (time.monotonic() - t0) * 1000.0
         net_start = time.monotonic()
+        deadline = net_start + self._timeout_s
         try:
             if self._transport is not None:
                 status = self._transport(self._path, payload, headers, self._timeout_s)
             else:
-                conn_cls = http.client.HTTPSConnection if self._use_tls else http.client.HTTPConnection
-                kwargs: dict[str, Any] = {"timeout": self._timeout_s}
-                if self._use_tls:
-                    kwargs["context"] = ssl.create_default_context()
-                conn = conn_cls(self._host, self._port, **kwargs)
-                try:
-                    conn.request("POST", self._path, body=payload, headers=headers)
-                    resp = conn.getresponse()
-                    resp.read(4096)
-                    status = int(resp.status)
-                finally:
-                    conn.close()
+                status = self._post_http(payload, headers, deadline)
+        except (socket.gaierror, ConnectionRefusedError, ssl.SSLError) as exc:
+            network_ms = (time.monotonic() - net_start) * 1000.0
+            return AdapterResult(
+                outcome="pre_send_failed",
+                reason=f"webhook_connect_failed:{type(exc).__name__}",
+                batch_ms=round(batch_ms, 3),
+                network_ms=round(network_ms, 3),
+            )
+        except _ConnectTimeoutError as exc:
+            network_ms = (time.monotonic() - net_start) * 1000.0
+            return AdapterResult(
+                outcome="pre_send_failed",
+                reason=f"webhook_connect_timeout:{exc}",
+                batch_ms=round(batch_ms, 3),
+                network_ms=round(network_ms, 3),
+            )
         except (OSError, http.client.HTTPException) as exc:
             network_ms = (time.monotonic() - net_start) * 1000.0
             return AdapterResult(
@@ -297,7 +310,6 @@ class GrokWebhookAdapter:
 
         network_ms = (time.monotonic() - net_start) * 1000.0
         if 200 <= status < 300:
-            # HTTP 200 confirms webhook receipt only, never native turn start or ack.
             return AdapterResult(
                 outcome="accepted",
                 reason="http_2xx_webhook_accepted",
@@ -318,8 +330,43 @@ class GrokWebhookAdapter:
             network_ms=round(network_ms, 3),
         )
 
+    def _post_http(self, payload: bytes, headers: dict[str, str], deadline: float) -> int:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise _ConnectTimeoutError("deadline_before_connect")
+        conn_cls = http.client.HTTPSConnection if self._use_tls else http.client.HTTPConnection
+        kwargs: dict[str, Any] = {"timeout": rem}
+        if self._use_tls:
+            kwargs["context"] = ssl.create_default_context()
+        conn = conn_cls(self._host, self._port, **kwargs)
+        try:
+            try:
+                conn.connect()
+            except TimeoutError as exc:
+                raise _ConnectTimeoutError("connect_timeout") from exc
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise _ConnectTimeoutError("deadline_after_connect")
+            if conn.sock is not None:
+                conn.sock.settimeout(rem)
+            conn.request("POST", self._path, body=payload, headers=headers)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("deadline_before_response")
+            if conn.sock is not None:
+                conn.sock.settimeout(rem)
+            resp = conn.getresponse()
+            resp.read(4096)
+            return int(resp.status)
+        finally:
+            conn.close()
+
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
         return None
+
+
+class _ConnectTimeoutError(Exception):
+    """Raised when connection setup fails or expires before request bytes are written."""
 
 
 class MewieAdapter:
@@ -341,7 +388,7 @@ class MewieAdapter:
         batch: Sequence[DispatchTarget] | None = None,
     ) -> AdapterResult:
         if self._socket_path is not None and not self._socket_path.exists():
-            return AdapterResult(outcome="unavailable", reason="mewie_socket_absent")
+            return AdapterResult(outcome="pre_send_failed", reason="mewie_socket_absent")
         if self._reader_active is not None and self._reader_active():
             return AdapterResult(outcome="accepted", reason="mewie_reader_notified")
         return AdapterResult(outcome="unavailable", reason="mewie_pull_only_waiting")
@@ -349,7 +396,7 @@ class MewieAdapter:
     def probe_status(self, item: DispatchTarget) -> AdapterOutcome | None:
         if self._reader_active is not None and self._reader_active():
             return "accepted"
-        return "unavailable"
+        return None
 
 
 def build_capabilities_matrix(

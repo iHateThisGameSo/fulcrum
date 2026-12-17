@@ -7,6 +7,7 @@ import os
 import re
 import select
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -14,9 +15,13 @@ from typing import Any
 
 from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, RouteAdapter, route_for_address
 from fulcrum.events_store import (
+    ROUTE_MODES,
     SCHEMA_SQL,
+    STATES,
     Tx,
+    apply_individual_results,
     cli_events,
+    init_default_routes,
     open_inotify,
     open_private_sqlite,
     query_metrics_snapshot,
@@ -24,18 +29,7 @@ from fulcrum.events_store import (
 )
 from fulcrum.storage import StorageLayout
 
-STATES = (
-    "persisted",
-    "queued",
-    "attempting",
-    "adapter_accepted",
-    "native_started",
-    "acked",
-    "replied",
-)
-ROUTE_MODES = ("legacy", "observe", "active")
 _VALID_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
 
 __all__ = ["EventDispatcher", "ROUTE_MODES", "STATES", "route_for_address", "run_cli_events"]
 
@@ -61,55 +55,70 @@ class EventDispatcher:
         legacy_inbox_dir: Path | None = None,
     ) -> None:
         self.db_path = db_path
-        self.conn = open_private_sqlite(db_path)
-        self.conn.executescript(SCHEMA_SQL)
-        self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
-        self._is_revoked = is_revoked or (lambda _addr: False)
-        self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
-        self.max_attempts = max(1, int(max_attempts))
-        self.max_hops = max(1, int(max_hops))
-        self.base_backoff_s = max(0.01, float(base_backoff_s))
-        self.safety_reconcile_s = max(0.1, float(safety_reconcile_s))
-        self.legacy_inbox_dir = legacy_inbox_dir
-        self._legacy_cursor: dict[str, tuple[int, int]] = {}
-        self._wake_r, self._wake_w = os.pipe2(os.O_NONBLOCK)
-        self._inotify_fd = open_inotify(legacy_inbox_dir)
-        self._rr_cursor = 0
-        self._empty_queue_ai_calls = 0
+        self._lock = threading.RLock()
+        self.conn: sqlite3.Connection | None = None
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
+        self._inotify_fd: int | None = None
         self._closed = False
-        self._init_routes()
+        try:
+            self.conn = open_private_sqlite(db_path)
+            self.conn.executescript(SCHEMA_SQL)
+            self._adapters: dict[str, RouteAdapter] = dict(adapters or {})
+            self._is_revoked = is_revoked or (lambda _addr: False)
+            self.max_inflight_per_recipient = max(1, int(max_inflight_per_recipient))
+            self.max_attempts = max(1, int(max_attempts))
+            self.max_hops = max(1, int(max_hops))
+            self.base_backoff_s = max(0.01, float(base_backoff_s))
+            self.safety_reconcile_s = max(0.1, float(safety_reconcile_s))
+            self.legacy_inbox_dir = legacy_inbox_dir
+            self._legacy_cursor: dict[str, tuple[int, int]] = {}
+            self._wake_r, self._wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            self._inotify_fd = open_inotify(legacy_inbox_dir)
+            self._rr_cursor = 0
+            self._empty_queue_ai_calls = 0
+            init_default_routes(self.conn, self._lock)
+        except Exception:
+            self.close()
+            raise
 
-    def _init_routes(self) -> None:
-        now = time.time()
-        with self._tx():
-            for route in VALID_ROUTES:
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)",
-                    (route, now),
-                )
+    def __enter__(self) -> EventDispatcher:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
     def _tx(self) -> Tx:
-        return Tx(self.conn)
+        assert self.conn is not None
+        return Tx(self.conn, self._lock)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for fd in (self._wake_r, self._wake_w, self._inotify_fd):
-            if fd is None:
-                continue
+        for attr in ("_wake_r", "_wake_w", "_inotify_fd"):
+            fd = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if self.conn is not None:
             try:
-                os.close(fd)
+                self.conn.close()
             except OSError:
                 pass
-        self._inotify_fd = None
-        self.conn.close()
 
     def signal_wake(self) -> None:
-        if self._closed:
+        wfd = self._wake_w
+        if self._closed or wfd is None:
             return
         try:
-            os.write(self._wake_w, b"w")
+            os.write(wfd, b"w")
         except OSError as exc:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
@@ -121,6 +130,7 @@ class EventDispatcher:
             raise ValueError(f"Invalid mode {mode!r}")
         ts = time.time() if now is None else float(now)
         with self._tx():
+            assert self.conn is not None
             self.conn.execute(
                 "INSERT INTO routes(route, mode, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(route) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
@@ -128,8 +138,10 @@ class EventDispatcher:
             )
 
     def route_modes(self) -> dict[str, str]:
-        rows = self.conn.execute("SELECT route, mode FROM routes ORDER BY route").fetchall()
-        return {row["route"]: row["mode"] for row in rows}
+        with self._lock:
+            assert self.conn is not None
+            rows = self.conn.execute("SELECT route, mode FROM routes ORDER BY route").fetchall()
+            return {row["route"]: row["mode"] for row in rows}
 
     def revert_route(self, route: str, *, now: float | None = None) -> dict[str, int]:
         """Suspend new dispatches on route, reconcile attempting rows, and restore legacy mode."""
@@ -137,6 +149,7 @@ class EventDispatcher:
             raise ValueError(f"Unknown route {route!r}")
         ts = time.time() if now is None else float(now)
         with self._tx():
+            assert self.conn is not None
             self.conn.execute("UPDATE routes SET mode = 'legacy', updated_at = ? WHERE route = ?", (ts, route))
             cur = self.conn.execute(
                 "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
@@ -174,16 +187,10 @@ class EventDispatcher:
             or is_receipt
             or is_terminal_reply
         )
-        if suppress:
-            reason = "suppressed_silent"
-        elif target.hop > self.max_hops:
-            reason = "max_hops"
-        elif target.expires_at_epoch <= ts:
-            reason = "expired"
-        else:
-            reason = ""
+        reason = "suppressed_silent" if suppress else ("max_hops" if target.hop > self.max_hops else ("expired" if target.expires_at_epoch <= ts else ""))
 
         with self._tx():
+            assert self.conn is not None
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO dispatches (
@@ -220,12 +227,14 @@ class EventDispatcher:
 
         if signal and reason == "":
             self.signal_wake()
-        row = self.conn.execute(
-            "SELECT state, outcome_reason FROM dispatches "
-            "WHERE message_id = ? AND recipient = ? AND event_type = ?",
-            (target.message_id, target.recipient, event_type),
-        ).fetchone()
-        return str(row["outcome_reason"] or row["state"])
+        with self._lock:
+            assert self.conn is not None
+            row = self.conn.execute(
+                "SELECT state, outcome_reason FROM dispatches "
+                "WHERE message_id = ? AND recipient = ? AND event_type = ?",
+                (target.message_id, target.recipient, event_type),
+            ).fetchone()
+            return str(row["outcome_reason"] or row["state"])
 
     def scan_legacy_inbox(self) -> int:
         """Observe closed local legacy files by (mtime_ns, size) without executing as commands."""
@@ -252,6 +261,7 @@ class EventDispatcher:
         """Recover unsignaled persisted rows and stale attempting rows without blind resends."""
         ts = time.time() if now is None else float(now)
         with self._tx():
+            assert self.conn is not None
             c1 = self.conn.execute(
                 "UPDATE dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?) "
                 "WHERE state = 'persisted' AND outcome_reason = ''",
@@ -267,37 +277,39 @@ class EventDispatcher:
         return {"promoted_persisted": c1.rowcount, "recovered_uncertain": c2.rowcount}
 
     def _reconcile_uncertain_rows(self, ts: float) -> int:
-        rows = self.conn.execute(
-            "SELECT * FROM dispatches WHERE state = 'queued' AND outcome_reason = 'uncertain' "
-            "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at_epoch, id LIMIT 64",
-            (ts,),
-        ).fetchall()
+        with self._lock:
+            assert self.conn is not None
+            rows = self.conn.execute(
+                "SELECT * FROM dispatches WHERE state = 'queued' AND outcome_reason = 'uncertain' "
+                "AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at_epoch, id LIMIT 64",
+                (ts,),
+            ).fetchall()
         resolved = 0
         for row in rows:
             adapter = self._adapters.get(row["route"])
             probed = adapter.probe_status(row_to_target(row)) if adapter is not None else None
             with self._tx():
+                assert self.conn is not None
                 if probed in ("accepted", "native_started"):
                     new_state = "native_started" if probed == "native_started" else "adapter_accepted"
-                    self.conn.execute(
+                    cur = self.conn.execute(
                         "UPDATE dispatches SET state = ?, outcome_reason = '', "
-                        "accepted_at = COALESCE(accepted_at, ?), next_retry_at = NULL WHERE id = ?",
+                        "accepted_at = COALESCE(accepted_at, ?), next_retry_at = NULL "
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
                         (new_state, ts, row["id"]),
                     )
-                    resolved += 1
-                elif probed == "unavailable":
-                    self.conn.execute(
-                        "UPDATE dispatches SET outcome_reason = 'unavailable', next_retry_at = ? WHERE id = ?",
-                        (ts + self.base_backoff_s, row["id"]),
-                    )
+                    resolved += cur.rowcount
                 elif row["attempts"] >= self.max_attempts:
+                    # Exhausted uncertain rows settle cleanly without looping or blind-resending.
                     self.conn.execute(
-                        "UPDATE dispatches SET outcome_reason = 'uncertain', next_retry_at = NULL WHERE id = ?",
+                        "UPDATE dispatches SET outcome_reason = 'uncertain_exhausted', next_retry_at = NULL "
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
                         (row["id"],),
                     )
                 else:
                     self.conn.execute(
-                        "UPDATE dispatches SET attempts = attempts + 1, next_retry_at = ? WHERE id = ?",
+                        "UPDATE dispatches SET attempts = attempts + 1, next_retry_at = ? "
+                        "WHERE id = ? AND state = 'queued' AND outcome_reason = 'uncertain'",
                         (ts + self.base_backoff_s * (2 ** min(row["attempts"], 5)), row["id"]),
                     )
         return resolved
@@ -306,6 +318,7 @@ class EventDispatcher:
         if not rows:
             return
         with self._tx():
+            assert self.conn is not None
             for row in rows:
                 reason = (
                     "expired"
@@ -323,6 +336,7 @@ class EventDispatcher:
         """Atomically reserve work for active routes enforcing round-robin fairness and correlation FIFO."""
         reserved: list[sqlite3.Row] = []
         with self._tx():
+            assert self.conn is not None
             candidates = self.conn.execute(
                 """
                 SELECT d.* FROM dispatches d
@@ -339,16 +353,31 @@ class EventDispatcher:
             if not candidates:
                 return []
 
-            inflight_rows = self.conn.execute(
-                "SELECT recipient, correlation_id, COUNT(*) AS cnt "
-                "FROM dispatches WHERE state = 'attempting' GROUP BY recipient, correlation_id"
-            ).fetchall()
             inflight: dict[str, int] = {}
-            active_corrs: set[str] = set()
-            for r in inflight_rows:
-                rec = str(r["recipient"])
-                inflight[rec] = inflight.get(rec, 0) + int(r["cnt"])
-                active_corrs.add(str(r["correlation_id"]))
+            blocked_corrs: dict[str, tuple[float, int]] = {}
+            for r in self.conn.execute(
+                """
+                SELECT recipient, correlation_id, state, outcome_reason, next_retry_at, created_at_epoch, id
+                FROM dispatches
+                WHERE state = 'attempting'
+                   OR (state = 'persisted' AND outcome_reason = '')
+                   OR (state = 'queued' AND (
+                        outcome_reason IN ('uncertain', 'uncertain_exhausted')
+                        OR (outcome_reason IN ('', 'pre_send_failed', 'unavailable') AND next_retry_at > ?)
+                   ))
+                """,
+                (ts,),
+            ):
+                if r["state"] == "attempting":
+                    rec = str(r["recipient"])
+                    inflight[rec] = inflight.get(rec, 0) + 1
+                    blocked_corrs[str(r["correlation_id"])] = (-1.0, -1)
+                else:
+                    corr = str(r["correlation_id"])
+                    key = (float(r["created_at_epoch"]), int(r["id"]))
+                    prev = blocked_corrs.get(corr)
+                    if prev is None or (prev != (-1.0, -1) and key < prev):
+                        blocked_corrs[corr] = key
 
             eligible_by_recipient: dict[str, list[sqlite3.Row]] = {}
             for row in candidates:
@@ -369,6 +398,10 @@ class EventDispatcher:
                         "UPDATE dispatches SET outcome_reason = 'max_attempts', next_retry_at = NULL WHERE id = ?",
                         (row["id"],),
                     )
+                    continue
+                corr = str(row["correlation_id"])
+                blk = blocked_corrs.get(corr)
+                if blk is not None and (blk == (-1.0, -1) or blk <= (float(row["created_at_epoch"]), int(row["id"]))):
                     continue
                 eligible_by_recipient.setdefault(row["recipient"], []).append(row)
 
@@ -391,7 +424,7 @@ class EventDispatcher:
                         continue
                     rows_for_rec = eligible_by_recipient[rec]
                     idx = per_rec_idx[rec]
-                    while idx < len(rows_for_rec) and str(rows_for_rec[idx]["correlation_id"]) in active_corrs:
+                    while idx < len(rows_for_rec) and str(rows_for_rec[idx]["correlation_id"]) in blocked_corrs:
                         idx += 1
                     per_rec_idx[rec] = idx + 1
                     if idx >= len(rows_for_rec):
@@ -405,7 +438,7 @@ class EventDispatcher:
                     )
                     if res.rowcount == 1:
                         inflight[rec] = cur_inflight + 1
-                        active_corrs.add(str(row["correlation_id"]))
+                        blocked_corrs[str(row["correlation_id"])] = (-1.0, -1)
                         reserved.append(row)
                         progressed = True
         return reserved
@@ -416,14 +449,20 @@ class EventDispatcher:
         self.reconcile_startup(now=ts)
         self._reconcile_uncertain_rows(ts)
 
-        observe_rows = self.conn.execute(
-            """
-            SELECT d.* FROM dispatches d
-            JOIN routes r ON r.route = d.route
-            WHERE r.mode = 'observe' AND d.state = 'queued'
-            ORDER BY d.created_at_epoch ASC, d.id ASC LIMIT 128
-            """
-        ).fetchall()
+        with self._lock:
+            assert self.conn is not None
+            observe_rows = self.conn.execute(
+                """
+                SELECT d.* FROM dispatches d
+                JOIN routes r ON r.route = d.route
+                WHERE r.mode = 'observe' AND d.state = 'queued'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM observe_decisions o
+                      WHERE o.message_id = d.message_id AND o.recipient = d.recipient AND o.route = d.route
+                  )
+                ORDER BY d.created_at_epoch ASC, d.id ASC LIMIT 256
+                """
+            ).fetchall()
         self._record_observe_only(observe_rows, ts)
 
         batch = self._reserve_batch(worker_id, ts, max_batch=max_batch)
@@ -438,10 +477,13 @@ class EventDispatcher:
         for route, group in by_route.items():
             adapter = self._adapters.get(route)
             if route == "grok" and adapter is not None and len(group) > 1:
-                targets = [row_to_target(r) for r in group]
-                result = adapter.dispatch(targets[0], batch=targets)
-                self._apply_batch_result(group, result, ts)
-                dispatched += len(group)
+                chunk_size = max(1, int(getattr(adapter, "max_batch", len(group))))
+                for start in range(0, len(group), chunk_size):
+                    chunk = group[start : start + chunk_size]
+                    targets = [row_to_target(r) for r in chunk]
+                    result = adapter.dispatch(targets[0], batch=targets)
+                    self._apply_individual_results([(row, result) for row in chunk], ts)
+                    dispatched += len(chunk)
                 continue
             results = [
                 (
@@ -456,68 +498,25 @@ class EventDispatcher:
             dispatched += len(group)
         return dispatched
 
-    def _apply_batch_result(self, rows: list[sqlite3.Row], result: AdapterResult, ts: float) -> None:
-        self._apply_individual_results([(row, result) for row in rows], ts)
-
     def _apply_individual_results(
         self,
         items: list[tuple[sqlite3.Row, AdapterResult]],
         ts: float,
     ) -> None:
-        with self._tx():
-            for row, result in items:
-                outcome = result.outcome
-                attempts = int(row["attempts"]) + 1
-                backoff = self.base_backoff_s * (2 ** min(attempts - 1, 5))
-                if outcome == "accepted":
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'adapter_accepted', outcome_reason = '', "
-                        "accepted_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                        "WHERE id = ? AND state = 'attempting'",
-                        (ts, result.batch_ms, result.network_ms, row["id"]),
-                    )
-                elif outcome == "native_started":
-                    started = result.native_started_at if result.native_started_at is not None else ts
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'native_started', outcome_reason = '', "
-                        "accepted_at = COALESCE(accepted_at, ?), native_started_at = ?, "
-                        "batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
-                        "WHERE id = ? AND state = 'attempting'",
-                        (ts, started, result.batch_ms, result.network_ms, row["id"]),
-                    )
-                elif outcome == "pre_send_failed":
-                    retry_at = (ts + backoff) if attempts < self.max_attempts else None
-                    final_reason = "pre_send_failed" if retry_at is not None else "max_attempts"
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
-                        "next_retry_at = ?, lease_owner = '', last_error = ? WHERE id = ?",
-                        (final_reason, retry_at, result.reason[:200], row["id"]),
-                    )
-                elif outcome == "ambiguous_outcome":
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
-                        "next_retry_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', last_error = ? "
-                        "WHERE id = ?",
-                        (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], row["id"]),
-                    )
-                elif outcome == "refused":
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = 'refused', "
-                        "next_retry_at = NULL, lease_owner = '', last_error = ? WHERE id = ?",
-                        (result.reason[:200], row["id"]),
-                    )
-                else:
-                    retry_at = (ts + backoff) if attempts < self.max_attempts else None
-                    final_reason = "unavailable" if retry_at is not None else "max_attempts"
-                    self.conn.execute(
-                        "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
-                        "next_retry_at = ?, lease_owner = '', last_error = ? WHERE id = ?",
-                        (final_reason, retry_at, result.reason[:200], row["id"]),
-                    )
+        assert self.conn is not None
+        apply_individual_results(
+            self.conn,
+            self._lock,
+            items,
+            ts,
+            max_attempts=self.max_attempts,
+            base_backoff_s=self.base_backoff_s,
+        )
 
     def record_native_started(self, message_id: str, recipient: str, *, event_type: str = "wake", at: float | None = None) -> bool:
         ts = time.time() if at is None else float(at)
         with self._tx():
+            assert self.conn is not None
             cur = self.conn.execute(
                 "UPDATE dispatches SET state = 'native_started', outcome_reason = '', "
                 "native_started_at = COALESCE(native_started_at, ?) "
@@ -530,8 +529,11 @@ class EventDispatcher:
     def record_ack(self, message_id: str, recipient: str, *, event_type: str = "wake", at: float | None = None) -> bool:
         ts = time.time() if at is None else float(at)
         with self._tx():
+            assert self.conn is not None
             cur = self.conn.execute(
-                "UPDATE dispatches SET state = 'acked', outcome_reason = '', "
+                "UPDATE dispatches SET "
+                "state = CASE WHEN state = 'replied' THEN 'replied' ELSE 'acked' END, "
+                "outcome_reason = CASE WHEN state = 'replied' THEN outcome_reason ELSE '' END, "
                 "acked_at = COALESCE(acked_at, ?) "
                 "WHERE message_id = ? AND recipient = ? AND event_type = ?",
                 (ts, message_id, recipient, event_type),
@@ -541,6 +543,7 @@ class EventDispatcher:
     def record_reply(self, message_id: str, recipient: str, *, event_type: str = "wake", at: float | None = None) -> bool:
         ts = time.time() if at is None else float(at)
         with self._tx():
+            assert self.conn is not None
             cur = self.conn.execute(
                 "UPDATE dispatches SET state = 'replied', outcome_reason = '', "
                 "replied_at = COALESCE(replied_at, ?) "
@@ -551,13 +554,15 @@ class EventDispatcher:
 
     def wait_for_work(self, *, now: float | None = None) -> bool:
         """Sleep until wake pipe or inotify signals, or next retry/safety deadline arrives."""
-        if self._closed:
+        if self._closed or self._wake_r is None:
             return False
         ts = time.time() if now is None else float(now)
-        row = self.conn.execute(
-            "SELECT MIN(next_retry_at) AS next_due FROM dispatches "
-            "WHERE state = 'queued' AND next_retry_at IS NOT NULL"
-        ).fetchone()
+        with self._lock:
+            assert self.conn is not None
+            row = self.conn.execute(
+                "SELECT MIN(next_retry_at) AS next_due FROM dispatches "
+                "WHERE state = 'queued' AND next_retry_at IS NOT NULL"
+            ).fetchone()
         next_due = row["next_due"] if row is not None else None
         timeout = self.safety_reconcile_s if next_due is None else max(0.0, min(self.safety_reconcile_s, float(next_due) - ts))
         watch_fds = [self._wake_r] + ([self._inotify_fd] if self._inotify_fd is not None else [])
@@ -576,11 +581,15 @@ class EventDispatcher:
         return True
 
     def get_record(self, message_id: str, recipient: str, event_type: str = "wake") -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?",
-            (message_id, recipient, event_type),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            assert self.conn is not None
+            row = self.conn.execute(
+                "SELECT * FROM dispatches WHERE message_id = ? AND recipient = ? AND event_type = ?",
+                (message_id, recipient, event_type),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def metrics_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
-        return query_metrics_snapshot(self.conn, self.route_modes(), self._empty_queue_ai_calls, now=now)
+        with self._lock:
+            assert self.conn is not None
+            return query_metrics_snapshot(self.conn, self.route_modes(), self._empty_queue_ai_calls, now=now)

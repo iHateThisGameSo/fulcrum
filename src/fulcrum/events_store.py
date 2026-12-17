@@ -6,12 +6,24 @@ import ctypes
 import json
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from fulcrum.events_adapters import VALID_ROUTES, DispatchTarget, build_capabilities_matrix
+from fulcrum.events_adapters import VALID_ROUTES, AdapterResult, DispatchTarget, build_capabilities_matrix
 from fulcrum.storage import StorageLayout, ensure_private_dir
+
+STATES = (
+    "persisted",
+    "queued",
+    "attempting",
+    "adapter_accepted",
+    "native_started",
+    "acked",
+    "replied",
+)
+ROUTE_MODES = ("legacy", "observe", "active")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS routes (
@@ -76,19 +88,31 @@ CREATE TABLE IF NOT EXISTS observe_decisions (
 
 
 class Tx:
-    """Immediate SQLite transaction context manager."""
+    """Thread-safe immediate SQLite transaction context manager."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock | None = None) -> None:
         self.conn = conn
+        self.lock = lock
 
     def __enter__(self) -> None:
-        self.conn.execute("BEGIN IMMEDIATE")
+        if self.lock is not None:
+            self.lock.acquire()
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except Exception:
+            if self.lock is not None:
+                self.lock.release()
+            raise
 
     def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
-        if exc_type is None:
-            self.conn.execute("COMMIT")
-        else:
-            self.conn.execute("ROLLBACK")
+        try:
+            if exc_type is None:
+                self.conn.execute("COMMIT")
+            else:
+                self.conn.execute("ROLLBACK")
+        finally:
+            if self.lock is not None:
+                self.lock.release()
 
 
 def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
@@ -99,13 +123,17 @@ def open_private_sqlite(db_path: Path) -> sqlite3.Connection:
         os.close(fd)
     if db_path.stat().st_mode & 0o777 != 0o600:
         os.chmod(db_path, 0o600)
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    prev_umask = os.umask(0o077)
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    finally:
+        os.umask(prev_umask)
 
 
 def percentile(sorted_vals: list[float], pct: float) -> float | None:
@@ -136,7 +164,7 @@ def query_metrics_snapshot(
     *,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Compute SQL-side telemetry without touching message bodies, secrets, or tokens."""
+    """Compute SQL-side telemetry without exposing message bodies, secrets, or tokens."""
     ts = time.time() if now is None else float(now)
     by_state = {
         r["state"]: int(r["cnt"])
@@ -197,12 +225,88 @@ def query_metrics_snapshot(
     }
 
 
+def apply_individual_results(
+    conn: sqlite3.Connection,
+    lock: threading.RLock,
+    items: list[tuple[sqlite3.Row, AdapterResult]],
+    ts: float,
+    *,
+    max_attempts: int,
+    base_backoff_s: float,
+) -> None:
+    """Apply adapter outcomes atomically while protecting post-dispatch terminal states."""
+    with Tx(conn, lock):
+        for row, result in items:
+            outcome = result.outcome
+            attempts = int(row["attempts"]) + 1
+            backoff = base_backoff_s * (2 ** min(attempts - 1, 5))
+            if outcome == "accepted":
+                conn.execute(
+                    "UPDATE dispatches SET state = 'adapter_accepted', outcome_reason = '', "
+                    "accepted_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (ts, result.batch_ms, result.network_ms, row["id"]),
+                )
+            elif outcome == "native_started":
+                started = result.native_started_at if result.native_started_at is not None else ts
+                conn.execute(
+                    "UPDATE dispatches SET state = 'native_started', outcome_reason = '', "
+                    "accepted_at = COALESCE(accepted_at, ?), native_started_at = ?, "
+                    "batch_ms = ?, network_ms = ?, lease_owner = '', next_retry_at = NULL "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (ts, started, result.batch_ms, result.network_ms, row["id"]),
+                )
+            elif outcome == "pre_send_failed":
+                retry_at = (ts + backoff) if attempts < max_attempts else None
+                final_reason = "pre_send_failed" if retry_at is not None else "max_attempts"
+                conn.execute(
+                    "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
+                    "next_retry_at = ?, lease_owner = '', last_error = ? "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                )
+            elif outcome == "ambiguous_outcome":
+                conn.execute(
+                    "UPDATE dispatches SET state = 'queued', outcome_reason = 'uncertain', "
+                    "next_retry_at = ?, batch_ms = ?, network_ms = ?, lease_owner = '', last_error = ? "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (ts + backoff, result.batch_ms, result.network_ms, result.reason[:200], row["id"]),
+                )
+            elif outcome == "refused":
+                conn.execute(
+                    "UPDATE dispatches SET state = 'queued', outcome_reason = 'refused', "
+                    "next_retry_at = NULL, lease_owner = '', last_error = ? "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (result.reason[:200], row["id"]),
+                )
+            else:
+                retry_at = (ts + backoff) if attempts < max_attempts else None
+                final_reason = "unavailable" if retry_at is not None else "max_attempts"
+                conn.execute(
+                    "UPDATE dispatches SET state = 'queued', outcome_reason = ?, "
+                    "next_retry_at = ?, lease_owner = '', last_error = ? "
+                    "WHERE id = ? AND state = 'attempting'",
+                    (final_reason, retry_at, result.reason[:200], row["id"]),
+                )
+
+
+def init_default_routes(conn: sqlite3.Connection, lock: threading.RLock) -> None:
+    """Seed default legacy route rows without overwriting existing assignments."""
+    now = time.time()
+    with Tx(conn, lock):
+        for route in VALID_ROUTES:
+            conn.execute(
+                "INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)",
+                (route, now),
+            )
+
+
 def open_inotify(directory: Path | None) -> int | None:
     """Open a non-blocking Linux inotify fd watching IN_CLOSE_WRITE | IN_MOVED_TO."""
     if directory is None:
         return None
-    ensure_private_dir(directory)
     try:
+        ensure_private_dir(directory)
         libc = ctypes.CDLL(None, use_errno=True)
         init1 = getattr(libc, "inotify_init1", None)
         add_watch = getattr(libc, "inotify_add_watch", None)
@@ -222,19 +326,37 @@ def open_inotify(directory: Path | None) -> int | None:
 
 
 def cli_events(cmd: str, layout: StorageLayout, *, db_path: str | None = None) -> int:
-    """Handle `fulcrum events` CLI subcommands read-only against the WAL dispatch store."""
-    target_db = Path(db_path) if db_path else (layout.state_dir / "bus" / "dispatch.sqlite3")
-    conn = open_private_sqlite(target_db)
+    """Handle `fulcrum events` CLI subcommands strictly read-only without mutating disk."""
+    target_db = Path(db_path) if db_path else (layout.state_dir / "bus-v1" / "dispatch.sqlite3")
+    default_modes = {route: "legacy" for route in VALID_ROUTES}
+    if not target_db.exists():
+        if cmd == "dispatch-metrics":
+            empty = {
+                "total": 0,
+                "by_state": {},
+                "by_reason": {},
+                "backlog_count": 0,
+                "max_queue_age_s": 0.0,
+                "empty_queue_ai_calls": 0,
+                "routes": default_modes,
+                "stage_latency_ms": {
+                    k: {"samples": 0, "p50": None, "p95": None}
+                    for k in ("persist_to_attempt", "batch", "network", "native_start", "ack")
+                },
+            }
+            print(json.dumps(empty, indent=2, sort_keys=True))
+            return 0
+        if cmd == "routes":
+            print(json.dumps(build_capabilities_matrix(default_modes), indent=2))
+            return 0
+        return 2
+
+    conn = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(SCHEMA_SQL)
-        now = time.time()
-        with Tx(conn):
-            for route in VALID_ROUTES:
-                conn.execute(
-                    "INSERT OR IGNORE INTO routes(route, mode, updated_at) VALUES (?, 'legacy', ?)",
-                    (route, now),
-                )
-        modes = {r["route"]: r["mode"] for r in conn.execute("SELECT route, mode FROM routes ORDER BY route")}
+        modes = dict(default_modes)
+        for r in conn.execute("SELECT route, mode FROM routes ORDER BY route"):
+            modes[r["route"]] = r["mode"]
         if cmd == "dispatch-metrics":
             print(json.dumps(query_metrics_snapshot(conn, modes, 0), indent=2, sort_keys=True))
             return 0

@@ -537,7 +537,7 @@ class Bus:
                 try:
                     item = json.loads(path.read_text())
                     frame = verify_delivery(item, address, path.stem, peers)
-                    if frame["recipient_identity"] != peers[address] or frame["expires_at_epoch"] <= time.time():
+                    if frame["recipient_identity"] != peers[address]:
                         continue
                 except (
                     KeyError,
@@ -550,6 +550,8 @@ class Bus:
                     continue
                 if after is not None and frame["message_id"] == after:
                     after_cursor = (float(frame["created_at_epoch"]), str(frame["message_id"]))
+                if frame["expires_at_epoch"] <= time.time():
+                    continue
                 # Only new broker wakes opt in. Older clients may have acknowledged
                 # earlier deliveries before the bus supported signed receipts.
                 signed = frame.get("ack_policy") == "signed-v1"

@@ -355,9 +355,14 @@ class Router:
             if action == "peers":
                 return sorted(self.bus.peers())
             if action == "read":
+                if not set(cmd) <= {"action", "history", "limit", "after"}:
+                    raise ValueError("Unsupported command or routing override")
+                history = cmd.get("history", False)
+                if not isinstance(history, bool):
+                    raise ValueError("history must be a boolean")
                 return self.bus.read(
                     addr,
-                    history=bool(cmd.get("history", False)),
+                    history=history,
                     limit=cmd.get("limit"),
                     after=cmd.get("after"),
                     signer=signer,
